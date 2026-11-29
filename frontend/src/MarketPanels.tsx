@@ -1,16 +1,17 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as echarts from 'echarts/core'
-import { LineChart, PieChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent } from 'echarts/components'
+import { PieChart } from 'echarts/charts'
+import { TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { loadHistory, loadMarket } from './api'
 import type { MarketHistory, PortfolioHistory, Position, Trade } from './api'
 import { readChartTheme } from './chartTheme'
+import PortfolioValueChart from './PortfolioValueChart'
 import { daysAgo, quoteTime } from './format'
 
 const Candles = lazy(() => import('./Candles'))
 
-echarts.use([LineChart, PieChart, GridComponent, TooltipComponent, CanvasRenderer])
+echarts.use([PieChart, TooltipComponent, CanvasRenderer])
 function chartOptions(theme: ReturnType<typeof readChartTheme>) {
   return {
     color: theme.series,
@@ -33,41 +34,16 @@ function PortfolioCharts({ history, positions, failed, valuationLoading, valuati
   history: PortfolioHistory | null; positions: Position[]; failed: boolean
   valuationLoading: boolean; valuationUnavailable: boolean
 }) {
-  const valueHost = useRef<HTMLDivElement>(null)
   const allocationHost = useRef<HTMLDivElement>(null)
-  const valueChart = useRef<ReturnType<typeof echarts.init>>(null)
   const allocationChart = useRef<ReturnType<typeof echarts.init>>(null)
   const showHistory = Boolean(history?.points.some(point => point.market_value !== null))
   const hasAllocation = positions.length > 0 && positions.every(position => position.market_value !== null)
 
   useLayoutEffect(() => {
-    const value = initChart(valueHost.current!)
     const allocation = initChart(allocationHost.current!)
-    valueChart.current = value.chart
     allocationChart.current = allocation.chart
-    return () => { value.dispose(); allocation.dispose() }
+    return allocation.dispose
   }, [])
-
-  useLayoutEffect(() => {
-    if (!history || !showHistory) return
-    const host = valueHost.current
-    const theme = readChartTheme(host!)
-    const axisLine = { lineStyle: { color: theme.muted } }
-    valueChart.current?.setOption({
-      ...chartOptions(theme),
-      animation: false,
-      grid: { left: 12, right: 20, top: 24, bottom: 12, containLabel: true },
-      tooltip: { ...tooltipColors(theme), trigger: 'axis', axisPointer: { lineStyle: { color: theme.focus } }, valueFormatter: (value: unknown) => value == null ? 'Unavailable' : usd.format(Number(value)) },
-      xAxis: { type: 'category', boundaryGap: false, axisLine, axisLabel: { color: theme.muted }, data: history.points.map(point => point.date) },
-      yAxis: { type: 'value', axisLabel: { color: theme.muted, formatter: (value: number) => compactUsd.format(value) },
-        splitLine: { lineStyle: { color: theme.border } } },
-      series: [{
-        type: 'line', name: 'Market value', showSymbol: false, connectNulls: false,
-        data: history.points.map(point => point.market_value === null ? null : Number(point.market_value)),
-        lineStyle: { width: 2 }, areaStyle: { opacity: 0.18 },
-      }],
-    })
-  }, [history, showHistory])
 
   useLayoutEffect(() => {
     if (!hasAllocation) return
@@ -87,8 +63,7 @@ function PortfolioCharts({ history, positions, failed, valuationLoading, valuati
     <section className="panel">
       <h2>Portfolio market value</h2>
       <div className="chart-frame" aria-busy={!history && !failed}>
-        <div className="chart chart-content" data-ready={showHistory} ref={valueHost}
-          role="img" aria-hidden={!showHistory} aria-label="Historical market value by trading day" />
+        {showHistory && history && <PortfolioValueChart history={history} />}
         {!showHistory && <p className="chart-placeholder muted">{failed ? 'Portfolio history unavailable.' :
           history ? 'No historical prices for the selected period.' : 'Loading portfolio history…'}</p>}
       </div>
@@ -108,7 +83,6 @@ function PortfolioCharts({ history, positions, failed, valuationLoading, valuati
 }
 
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
-const compactUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact' })
 
 export default function MarketPanels({
   account, trades, positions, valuationLoading, valuationUnavailable, onRefresh, range, onRangeChange,

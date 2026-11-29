@@ -2,9 +2,9 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from app.agent.conversations import MIGRATIONS, SendMessage
+from app.agent.conversations import MIGRATIONS
 from app.db import connect, migrate
-from test_agent import ScriptedModel, call, final, native, setup
+from app.main import create_app
 from test_conversations import create, send
 from test_portfolio import record
 
@@ -18,12 +18,16 @@ def _add(client, title, prompt):
 
 
 def test_crud_reorder_restart_and_version_one_conversation_migration(tmp_path):
-    app = setup(tmp_path, ScriptedModel())
+    app = create_app(tmp_path / "portfolio.sqlite3")
     store = app.state.conversations
     migrate(store.path, MIGRATIONS[:1])
     previous = store.create()
-    store.begin(previous.id, SendMessage(id=uuid4(), question="Already stored in schema version one."))
-    saved_before = store.get(previous.id)
+    with connect(store.path, write=True) as db:
+        db.execute(
+            """INSERT INTO conversation_turns(conversation_id,id,question,created_at,status)
+               VALUES(?,?,?,?,'interrupted')""",
+            (previous.id, str(uuid4()), "Already stored in schema version one.", previous.created_at.isoformat()),
+        )
     with TestClient(app) as client:
         assert client.get(PROMPTS).json() == []
         a = _add(client, "First", "A full prompt.")
@@ -41,20 +45,29 @@ def test_crud_reorder_restart_and_version_one_conversation_migration(tmp_path):
         assert client.put(PROMPTS + "/order", json={"ids": [b["id"], a["id"], c["id"]]}).status_code == 409
         ordered = client.put(PROMPTS + "/order", json={"ids": [b["id"], a["id"]]}).json()
         assert [item["id"] for item in ordered] == [b["id"], a["id"]]
-        assert store.get(previous.id) == saved_before
+        saved = store.get(previous.id).turns
+        assert len(saved) == 1
+        assert saved[0].question == "Already stored in schema version one."
+        assert saved[0].status == "interrupted"
+        assert not saved[0].workflow_enabled
         with connect(store.path) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
-    with TestClient(setup(tmp_path, ScriptedModel())) as restarted:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
+    with TestClient(create_app(tmp_path / "portfolio.sqlite3")) as restarted:
         restored = restarted.get(PROMPTS).json()
         assert restored == ordered
         assert [item["prompt"] for item in restored] == ["A multiline\nprompt.", "New full text."]
 
 
-def test_prompt_body_is_a_normal_conversation_turn_with_tool_history(tmp_path):
-    model = ScriptedModel(native(call("get_transactions", symbols=["VOO"])), {}, final())
-    with TestClient(setup(tmp_path, model)) as client:
+def test_prompt_body_is_a_normal_conversation_turn_with_tool_history(tmp_path, monkeypatch):
+    app = create_app(tmp_path / "portfolio.sqlite3")
+
+    async def synthesize(*args, **kwargs):
+        return {"content": '{"claims":[],"further_research":[]}'}
+
+    monkeypatch.setattr(app.state.agent_model, "chat", synthesize)
+    with TestClient(app) as client:
         record(client)
-        saved = _add(client, "Read VOO", "Show my VOO transactions.")
+        saved = _add(client, "Read VOO", "List my recent trades")
         active = create(client)
         other = create(client)
         message_id = str(uuid4())
@@ -64,7 +77,7 @@ def test_prompt_body_is_a_normal_conversation_turn_with_tool_history(tmp_path):
         assert client.get(other).json()["turns"] == []
         [turn] = client.get(active).json()["turns"]
         assert turn["question"] == saved["prompt"] and turn["id"] == message_id
-        assert turn["result"]["activity"][-1]["tool"] == "get_transactions"
+        assert any(item["tool"] == "get_transactions" for item in turn["result"]["activity"])
         assert turn["result"]["sources"][0]["id"] == "E1"
         assert client.delete(PROMPTS + "/" + saved["id"]).status_code == 204
         assert client.get(active).json()["turns"] == [turn]

@@ -52,29 +52,27 @@ Install Python 3.14, uv, Node.js 24 with npm, and Ollama with `gemma4:31b`. Doub
 $env:INVESTMENT_OLLAMA_URL = 'http://127.0.0.1:11434'
 ```
 
-The backend accepts HTTP origins on `127.0.0.1` or `[::1]`. The model name is defined in the [Ollama adapter](../../backend/app/agent/ollama.py). Planning sends native tool definitions to `/api/chat`, and the synthesis pass uses a JSON Schema. Portfolio, market, and research views remain available if Ollama is down. For a custom Ollama port, start the Ollama server separately and set the environment variable in the terminal that launches the app.
+The backend accepts HTTP origins on `127.0.0.1` or `[::1]`. The model name is defined in the [Ollama adapter](../../backend/app/agent/ollama.py). LangGraph planning and synthesis use structured outputs with the local model. Portfolio, market, and research views remain available if Ollama is down. For a custom Ollama port, start the Ollama server separately and set the environment variable in the terminal that launches the app.
 
 ## 5. How the LLM uses the web
 
 Ollama runs inference locally. FastAPI's research adapters make the outbound requests. The Agent can answer general knowledge directly, use tools for current or private facts, and combine tool evidence with local reasoning for mixed questions.
 
 - **Search.** News Search in Local Agent searches in Exa's news category. The Agent's `web_search` supports general public topics and an optional publication window of 1–90 days.
-- **Privacy.** The backend limits queries to public wording from the current request, approved public instrument identifiers, and locally generated translations or synonyms. The isolated expansion call receives filtered public clauses and approved instrument metadata. Trade records, quantities, cost basis, balances, credentials, and chat history stay out of outbound query context. Mixed investment-history and macroeconomic questions can use independent public economic vocabulary.
+- **Privacy.** The gateway accepts literal public topics and validates translations or synonyms generated from public clauses. Trade records, account fields, credentials, and prior turns stay out of outbound query context. Yahoo market reads receive a public ticker and query dates. [Gateway design](LANGGRAPH_PHASE_4.md)
 - **Page retrieval.** The Agent's `web_fetch` accepts a source ID from the current turn. The backend resolves and validates the associated public HTTPS URL. Planning gets source IDs, domains, publication dates, and matching public terms. Search and page excerpts are presented as untrusted text only in tool-disabled synthesis. Page access failures appear in source status.
 - **Evidence and cache.** The research database stores publication, search retrieval, and page-fetch times separately. Search results are fresh for 30 minutes and page excerpts for one day. The service can fall back to stale results with a notice. The server filters unknown citation IDs, links in generated analysis, and numbers absent from cited evidence. A citation still needs to support the interpretation. If a mixed investment-history question lacks public evidence, the Agent can give a cited local analysis and disclose the economic evidence gap.
 
 ## 6. Agent loop and MCP setup
 
-The [Python orchestrator](../../backend/app/agent/orchestrator.py) gives Gemma the question and a bounded conversation context. Gemma selects native tool calls. The backend checks the [tool allowlist](../../backend/app/agent/tools.py) and Pydantic schemas, executes accepted calls within time limits, and returns tool results to the model. Gemma can search, inspect source metadata, fetch pages, refine its query, and continue through multiple rounds. The loop ends when the model stops calling tools, a budget is reached, or the turn times out. It uses Python and asyncio directly, with no LangChain or LangGraph dependency.
+The default [LangGraph workflow](../../backend/app/agent/workflow.py) validates the Supervisor's plan and runs independent Agent I/O in parallel. The Supervisor bounds tool work and supplemental research. Validated synthesis and source references are assembled locally. Saved chats can resume using existing SQLite checkpoints and can wait for human approval.
 
-- Each turn allows up to six planning rounds, twelve tool attempts counted against the budget, and four page-fetch attempts. The overall deadline is 150 seconds. A planning call has up to 36 seconds, synthesis has up to 35 seconds, and tools have individual deadlines.
-- Query rejections provide repair guidance and approved alternatives when available. Repeated equivalent rejected queries skip tool execution. Search failures, timeouts, stale data, and insufficient evidence surface as status or warnings.
-- Holdings, transactions, valuation, market history, the economic calendar, and the local clock are Python tools in the same allowlist. The two web adapters use MCP.
+LangGraph is the sole executor. The global Agent status panel shows chat runs and background jobs separately. Existing history remains readable and saved LangGraph requests can resume from their checkpoint.
 
 | MCP | Transport and tool | Setup |
 | --- | --- | --- |
 | Exa Search | Remote Streamable HTTP, calling `web_search_advanced_exa`. The default endpoint is defined in the [MCP adapter](../../backend/app/research/mcp_research.py). | Anonymous access is subject to provider limits. To use your account quota, set `EXA_API_KEY` in the backend process environment before startup. The adapter sends it in the Authorization header. |
-| MCP Fetch | Local stdio subprocess, started with the backend Python interpreter using `-m mcp_server_fetch --no-readability-js`, calling `fetch`. | Installed through uv's locked dependencies and started as needed. A separate MCP client or service setup is unnecessary. Websites may reject automated retrieval through robots rules or access controls. |
+| Public web fetch | The backend gateway validates cached source URLs, checks robots rules and pins a public IP separately for each HTTPS connection. | Websites may decline automated retrieval. The app retains available search excerpts when retrieval is unavailable. |
 
 Fed, BEA, and BLS use their official calendar adapters. The calendar refreshes daily, and failed automatic refreshes are eligible for retry after an hour. Timed events are stored in UTC and shown in America/Chicago. Events published without a time retain date-only precision. If BLS blocks automated access, download its official ICS export and select **Import official BLS .ics**. The optional `INVESTMENT_BLS_CONTACT` email is used in the BLS request User-Agent. The calendar establishes release schedules. Verify actual figures against separate public sources.
 

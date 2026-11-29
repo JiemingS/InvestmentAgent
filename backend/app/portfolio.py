@@ -48,6 +48,7 @@ class PortfolioLedger:
     def __init__(self):
         self.holdings: dict[str, Holding] = {}
         self.net_cash = self.realized_pnl = ZERO
+        self.buy_cash = self.sell_cash = ZERO
 
     def apply(self, event: Transaction | Split) -> None:
         holding = self.holdings.setdefault(event.symbol, Holding())
@@ -64,6 +65,7 @@ class PortfolioLedger:
                 holding.shares += quantity
                 holding.basis += cost
                 self.net_cash += cost
+                self.buy_cash += cost
                 return
 
             if quantity > holding.shares:
@@ -75,6 +77,7 @@ class PortfolioLedger:
             proceeds = gross - event.fees
             self.realized_pnl += proceeds - disposed_basis
             self.net_cash -= proceeds
+            self.sell_cash += proceeds
             holding.shares -= quantity
             holding.basis -= disposed_basis
 

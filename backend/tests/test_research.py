@@ -50,7 +50,7 @@ def test_article_summary_uses_body_and_rejects_unverifiable_quotes(tmp_path):
             ]})}
 
     app.state.financial_research.provider = Provider()
-    app.state.local_agent.model = model = Model()
+    app.state.agent_model = model = Model()
     with TestClient(app) as client:
         [article] = client.post("/api/research/search", json={"query": "earnings", "days": 30}).json()["articles"]
         response = client.post("/api/research/articles/" + article["id"] + "/summary")
@@ -124,6 +124,44 @@ def test_exa_general_web_mode_omits_news_category_and_optional_date_filter(monke
     assert "category" not in first and "startPublishedDate" not in first
     assert "category" not in second and second["startPublishedDate"] == (NOW - timedelta(days=7)).isoformat()
     assert news["category"] == "news"
+
+
+def test_shared_public_search_survives_one_cancelled_waiter_and_separates_categories(tmp_path):
+    from app.research.research_service import ResearchService
+    from app.research.store import migrate_research
+
+    database = tmp_path / "research.sqlite3"
+    migrate_research(database)
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        class Provider:
+            async def search(self, query, days, now, *, news_only=True):
+                calls.append((query, days, news_only))
+                entered.set()
+                await release.wait()
+                return []
+
+        service = ResearchService(database, Provider(), lambda: NOW)
+        first = asyncio.create_task(service.search("public topic", None, force=False, news_only=False))
+        await entered.wait()
+        second = asyncio.create_task(service.search("public topic", None, force=True, news_only=False))
+        await asyncio.sleep(0)
+        first.cancel()
+        try:
+            await first
+        except asyncio.CancelledError:
+            pass
+        release.set()
+        assert (await second).days == 0
+        assert (await service.search("public topic", None, force=False, news_only=True)).days == 0
+        await service.search("public topic", None, force=False, news_only=False)
+        await service.close()
+        assert calls == [("public topic", None, False), ("public topic", None, True)]
+
+    asyncio.run(run())
 
 
 def test_search_and_fetch_use_separate_database_cache_and_keep_attribution(tmp_path):

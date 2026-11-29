@@ -2,25 +2,23 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
-import ipaddress
 import json
 import re
-import sys
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx2
-from mcp import Client, StdioServerParameters
+from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
+from ..gateway import Classification, Data, EXA_ENDPOINT, GATEWAY, GatewayDenied, public_query, public_url
 from .models import Article
 
-EXA_ENDPOINT = "https://mcp.exa.ai/mcp?tools=web_search_advanced_exa"
 MAX_ARTICLES = 6
 SEARCH_EXCERPT_CHARS = 700
 FETCH_EXCERPT_CHARS = 1200
 ARTICLE_FETCH_CHARS = 48_000
-TRUNCATION_NOTICE = "<error>Content truncated."
 
 
 @dataclass(frozen=True)
@@ -34,29 +32,40 @@ class ResearchError(RuntimeError):
     pass
 
 
+class RetryableResearchError(ResearchError):
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _temporary(error: BaseException) -> bool:
+    if isinstance(error, BaseExceptionGroup):
+        return bool(error.exceptions) and all(_temporary(child) for child in error.exceptions)
+    if isinstance(error, httpx2.HTTPStatusError):
+        return error.response.status_code in (429, 500, 502, 503, 504)
+    return isinstance(error, (TimeoutError, httpx2.TimeoutException, httpx2.NetworkError))
+
+
+def _retry_after(error: BaseException) -> float | None:
+    if isinstance(error, BaseExceptionGroup):
+        return max((value for child in error.exceptions if (value := _retry_after(child)) is not None),
+                   default=None)
+    if not isinstance(error, httpx2.HTTPStatusError):
+        return None
+    value = error.response.headers.get("Retry-After")
+    if value and re.fullmatch(r"d{1,9}", value):
+        return float(value)
+    if value:
+        try:
+            target = parsedate_to_datetime(value)
+            return max(0, (target - datetime.now(UTC)).total_seconds()) if target.tzinfo else None
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return 2.0 if error.response.status_code == 429 else None
+
+
 def _short(value: str, limit: int) -> str:
     return " ".join(value.split())[:limit]
-
-
-def public_url(value: str) -> str | None:
-    if len(value) > 2048 or re.search(r"[\s\\\x00-\x1f]", value):
-        return None
-    try:
-        parsed = urlsplit(value)
-        host = (parsed.hostname or "").lower().rstrip(".").encode("idna").decode("ascii")
-        if parsed.scheme != "https" or parsed.username is not None or parsed.port not in (None, 443):
-            return None
-        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", host) or host.endswith((".local", ".localhost", ".internal")):
-            return None
-        try:
-            ipaddress.ip_address(host)
-        except ValueError:
-            pass
-        else:
-            return None
-        return urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
-    except (UnicodeError, ValueError):
-        return None
 
 
 def _identity(url: str) -> str:
@@ -122,7 +131,10 @@ def parse_exa(payload: object, retrieved: datetime, cutoff: datetime | None) -> 
 @asynccontextmanager
 async def _exa_transport(api_key: str | None):
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    async with httpx2.AsyncClient(headers=headers, timeout=12, follow_redirects=False) as http:
+    async with httpx2.AsyncClient(
+        headers=headers, timeout=12, follow_redirects=False, trust_env=False,
+        event_hooks={"request": [GATEWAY.validate_exa_request]},
+    ) as http:
         async with streamable_http_client(EXA_ENDPOINT, http_client=http) as (read, write):
             yield read, write
 
@@ -136,6 +148,10 @@ class MCPResearch:
         self.api_key = api_key
 
     async def search(self, query: str, days: int | None, now: datetime, *, news_only: bool = True) -> list[Article]:
+        try:
+            query = public_query(query)
+        except GatewayDenied as error:
+            raise ResearchError(str(error)) from error
         cutoff = now - timedelta(days=days) if days is not None else None
         arguments = {
             "query": query, "numResults": MAX_ARTICLES,
@@ -147,21 +163,24 @@ class MCPResearch:
         if cutoff is not None:
             arguments.update(startPublishedDate=cutoff.isoformat(), endPublishedDate=now.isoformat())
         try:
+            GATEWAY.validate_exa_tool("web_search_advanced_exa", arguments)
             async with asyncio.timeout(20):
                 async with Client(_exa_transport(self.api_key), mode="legacy", read_timeout_seconds=12) as client:
                     result = await client.call_tool("web_search_advanced_exa", arguments)
         except Exception as error:
+            if _temporary(error):
+                raise RetryableResearchError("Exa MCP is unavailable. Try again later.", _retry_after(error)) from error
             raise ResearchError("Exa MCP is unavailable. Try again later.") from error
         if result.is_error:
             if "rate limit" in _text(result).casefold():
-                raise ResearchError("Exa MCP search was rate-limited.")
+                raise RetryableResearchError("Exa MCP search was rate-limited.", retry_after=2)
             raise ResearchError("Exa MCP could not complete the search.")
         try:
             payload = result.structured_content or json.loads(_text(result))
         except (TypeError, ValueError) as error:
             message = _text(result).casefold()
             if "rate limit" in message or "429" in message:
-                raise ResearchError("Exa MCP search was rate-limited.") from error
+                raise RetryableResearchError("Exa MCP search was rate-limited.", retry_after=2) from error
             raise ResearchError("Exa MCP returned an unrecognized search response.") from error
         return parse_exa(payload, now, cutoff)
 
@@ -173,29 +192,8 @@ class MCPResearch:
         return await self._fetch_page(url, max_length=ARTICLE_FETCH_CHARS)
 
     async def _fetch_page(self, url: str, *, max_length: int) -> FetchedPage:
-        if not public_url(url):
-            raise ResearchError("The article URL is not a supported public HTTPS address.")
-        server = StdioServerParameters(
-            command=sys.executable, args=["-m", "mcp_server_fetch", "--no-readability-js"],
-            env={"PYTHONIOENCODING": "utf-8"},
-        )
         try:
-            async with asyncio.timeout(20):
-                async with Client(server, read_timeout_seconds=15) as client:
-                    result = await client.call_tool("fetch", {
-                        "url": url, "max_length": max_length, "timeout_ms": 10000,
-                    })
+            final_url, body, partial = await GATEWAY.article(Data(url, Classification.PROVIDER_REFERENCE), max_length)
         except Exception as error:
-            raise ResearchError("The local MCP Fetch server is unavailable.") from error
-        if result.is_error:
-            raise ResearchError("MCP Fetch could not access the page. The site may restrict automated reading.")
-        text = _text(result)
-        header = re.search(r"(?m)^Contents of (\S+):\s*\n", text)
-        if not header or "cannot be simplified" in text[:header.start()].casefold():
-            raise ResearchError("MCP Fetch did not return readable page text.")
-        final_url = public_url(header[1])
-        body, truncated, _ = text[header.end():].partition(TRUNCATION_NOTICE)
-        body = body.strip()
-        if not final_url or not body or body.startswith("<error>"):
-            raise ResearchError("MCP Fetch did not return readable page text.")
-        return FetchedPage(final_url, body, bool(truncated))
+            raise ResearchError("The public page was unavailable or restricted automated reading.") from error
+        return FetchedPage(final_url, body, partial)

@@ -1,3 +1,4 @@
+import { AgentDashboard } from './AgentStatus'
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -431,6 +432,7 @@ function Workspace() {
         <Suspense fallback={<p role="status">Loading news search…</p>}><NewsSearchPanel /></Suspense>
       </div>}
     </main>}
+    <AgentDashboard />
   </>
 }
 

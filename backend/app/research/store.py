@@ -75,6 +75,28 @@ RESEARCH_MIGRATIONS = (
         )
         """,
     ),
+    (
+        """
+        CREATE TABLE news_documents (
+            article_id TEXT PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL,
+            url TEXT NOT NULL,
+            checked_at TEXT NOT NULL,
+            partial INTEGER NOT NULL,
+            chunks TEXT NOT NULL,
+            embedding_model TEXT,
+            vectors TEXT
+        )
+        """,
+        """
+        CREATE TABLE news_digests (
+            article_id TEXT NOT NULL REFERENCES news_documents(article_id) ON DELETE CASCADE,
+            cache_key TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            PRIMARY KEY (article_id, cache_key)
+        )
+        """,
+    ),
 )
 
 

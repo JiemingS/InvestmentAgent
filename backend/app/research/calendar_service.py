@@ -1,27 +1,30 @@
 import asyncio
 import json
-import logging
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
 from ..db import connect
+from ..observability import note_cache
+from ..single_flight import SingleFlight
 from .calendars import CalendarBatch, OfficialCalendars, SOURCES, parse_bls
 from .models import Agency, CalendarResult, CalendarStatus, CHICAGO, Event
 
 REFRESH_INTERVAL = timedelta(days=1)
 RETRY_INTERVAL = timedelta(hours=1)
-LOGGER = logging.getLogger(__name__)
 
 
 class CalendarService:
     def __init__(
         self, database: Path, provider: OfficialCalendars, clock: Callable[[], datetime] | None = None,
+        *, ttl: timedelta = REFRESH_INTERVAL,
     ):
         self.database = database
         self.provider = provider
         self.clock = clock or (lambda: datetime.now(UTC))
         self.locks = {agency: asyncio.Lock() for agency in Agency}
+        self.ttl = ttl
+        self._flights: SingleFlight[Agency, None] = SingleFlight()
 
     def statuses(self, agencies: list[Agency]) -> list[CalendarStatus]:
         with connect(self.database) as connection:
@@ -53,27 +56,41 @@ class CalendarService:
         return CalendarResult(events=events, sources=self.statuses(agencies))
 
     async def refresh(self, agencies: list[Agency], *, force: bool = False) -> list[CalendarStatus]:
-        await asyncio.gather(*(self._refresh_agency(agency, force) for agency in agencies))
-        return self.statuses(agencies)
+        selected = dict.fromkeys(agencies)
+        if not force:
+            now = self.clock()
+            selected = {status.agency: None for status in self.statuses(list(selected))
+                        if self._due(status, now) or self._flights.active(status.agency)}
+        await asyncio.gather(*(self._flights.run(agency, lambda agency=agency: self._refresh_agency(agency, force))
+                               for agency in selected))
+        results = self.statuses(agencies)
+        for result in results:
+            attempt = max(filter(None, (result.last_attempt_at, result.last_import_at)), default=None)
+            degraded = result.status in {"partial", "error"}
+            retry_at = attempt + min(RETRY_INTERVAL, self.ttl) if degraded and attempt else None
+            note_cache(
+                f"calendar_{result.agency.value.lower()}",
+                "unavailable" if result.last_success_at is None else "stale" if degraded
+                else "refreshed" if result.agency in selected else "hit",
+                data_at=result.last_success_at, checked_at=attempt, retry_at=retry_at,
+                expires_at=attempt + self.ttl if attempt and not degraded else None,
+                error_code="calendar_refresh_failed" if degraded else None,
+            )
+        return results
 
-    async def refresh_daily(self) -> None:
-        while True:
-            await asyncio.sleep(REFRESH_INTERVAL.total_seconds())
-            try:
-                await self.refresh(list(Agency))
-            except Exception:
-                LOGGER.exception("Daily calendar refresh failed")
+    async def close(self) -> None:
+        await self._flights.close()
+
+    def _due(self, status: CalendarStatus, now: datetime) -> bool:
+        activity = max((stamp for stamp in (status.last_attempt_at, status.last_import_at) if stamp), default=None)
+        interval = min(RETRY_INTERVAL, self.ttl) if status.status in ("error", "partial") else self.ttl
+        return activity is None or now - activity >= interval
 
     async def _refresh_agency(self, agency: Agency, force: bool) -> None:
         async with self.locks[agency]:
             now = self.clock()
             [status] = self.statuses([agency])
-            activity = max(
-                (value for value in (status.last_attempt_at, status.last_import_at) if value is not None),
-                default=None,
-            )
-            interval = RETRY_INTERVAL if status.status in ("error", "partial") else REFRESH_INTERVAL
-            if not force and activity and now - activity < interval:
+            if not force and not self._due(status, now):
                 return
             try:
                 async with asyncio.timeout(24):

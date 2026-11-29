@@ -89,6 +89,18 @@ class PortfolioPoint(BaseModel):
     market_value: FixedDecimal | None
 
 
+class PortfolioPeriod(BaseModel):
+    start: date
+    end: date
+    start_value: FixedDecimal
+    end_value: FixedDecimal
+    buy_cash: FixedDecimal
+    sell_cash: FixedDecimal
+    trade_adjusted_change: FixedDecimal
+
+
 class PortfolioHistory(BaseModel):
     points: list[PortfolioPoint]
     warnings: list[str]
+    period: PortfolioPeriod | None = Field(default=None, exclude_if=lambda value: value is None)
+    quote_updated_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)

@@ -4,14 +4,16 @@ from datetime import datetime, timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
 import re
-from typing import Annotated, Awaitable, Callable, Literal
+from typing import Annotated, Callable, Literal
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from ..exchange import market_sessions
+from ..gateway import Classification, GatewayDenied, has_credentials, public_query
 from ..market import MarketDataService
+from ..portfolio_service import PortfolioService
 from ..research.calendar_service import CalendarService
 from ..research.mcp_research import ResearchError, public_url
 from ..research.models import Agency, CHICAGO, Article
@@ -21,7 +23,8 @@ from ..transactions import list_transactions
 from ..valuation import value_portfolio
 from .models import Evidence, EvidenceID, EvidenceKind
 from .public_search import (
-    JOURNEY, MACRO, PUBLIC_MACRO_QUERY, SECRET, WORDS, public_clauses, public_terms, query_words, scoped_query, terms_from_text,
+    JOURNEY, MACRO, PUBLIC_MACRO_QUERY, WORDS, approved_rewrite, literal_public_topic,
+    public_terms, scoped_query, terms_from_text,
 )
 
 Ticker = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9]{0,5}(?:[.-][A-Z0-9]{1,3})?$")]
@@ -100,6 +103,9 @@ class SearchRejected(ToolRejected):
         self.suggestions = suggestions or []
 
 
+NO_PUBLIC_SEARCH_RESULTS = "Exa returned no usable public sources for this query."
+
+
 @dataclass
 class ToolResult:
     sources: list[str] = field(default_factory=list)
@@ -115,15 +121,13 @@ class ToolContext:
     research: ResearchService
     question: str
     now: Callable[[], datetime]
-    expand_public_search: Callable[[list[str], list[str]], Awaitable[list[str]]] | None = None
     evidence: dict[str, Evidence] = field(default_factory=dict)
     article_ids: dict[str, str] = field(default_factory=dict)
     web_matches: dict[str, list[str]] = field(default_factory=dict)
     valuations: dict[tuple[str, ...], PortfolioValuation] = field(default_factory=dict)
     ledger: list[Transaction] | None = None
     public_instruments: set[str] = field(default_factory=set)
-    search_ideas: list[str] = field(default_factory=list)
-    search_expanded: bool = False
+    portfolio_service: PortfolioService | None = None
 
     def add(self, kind: EvidenceKind, title: str, text: str, **details) -> str:
         if details.get("url"):
@@ -144,7 +148,10 @@ class ToolContext:
         key = tuple(sorted(set(symbols)))
         if key not in self.valuations:
             trades = await self.trades(symbols)
-            self.valuations[key] = await asyncio.to_thread(value_portfolio, trades, self.market)
+            if self.portfolio_service is not None:
+                self.valuations[key] = await asyncio.to_thread(self.portfolio_service.value, trades)
+            else:
+                self.valuations[key] = await asyncio.to_thread(value_portfolio, trades, self.market)
         return self.valuations[key]
 
 
@@ -180,7 +187,8 @@ async def local_time(ctx: ToolContext, args: ClockArgs) -> ToolResult:
 
 async def holdings(ctx: ToolContext, args: PortfolioArgs) -> ToolResult:
     data = await ctx.valuation(args.symbols)
-    ctx.public_instruments.update(row.symbol for row in data.positions if row.symbol in PUBLIC_INSTRUMENTS)
+    ctx.public_instruments.update(symbol for symbol in args.symbols if symbol in PUBLIC_INSTRUMENTS
+                                  and symbol.casefold() in public_terms(ctx.question))
     sources = [ctx.add(
         "portfolio", f"Local holdings · {row.symbol}",
         f"{row.symbol}: {_shares(row.shares)} shares; average cost per share {_amount(row.average_cost_per_share)}; "
@@ -233,7 +241,8 @@ async def current_values(ctx: ToolContext, args: PortfolioArgs) -> ToolResult:
     data = await ctx.valuation([])
     total = data.summary.market_value
     selected = [row for row in data.positions if not args.symbols or row.symbol in args.symbols]
-    ctx.public_instruments.update(row.symbol for row in selected if row.symbol in PUBLIC_INSTRUMENTS)
+    ctx.public_instruments.update(symbol for symbol in args.symbols if symbol in PUBLIC_INSTRUMENTS
+                                  and symbol.casefold() in public_terms(ctx.question))
     def weight(value):
         if value is None or not total or total <= 0:
             return "unavailable"
@@ -380,45 +389,31 @@ def _news_text(article: Article) -> str:
 
 
 async def _public_search_query(ctx: ToolContext, proposal: str) -> str:
-    if SECRET.search(ctx.question):
+    if has_credentials(ctx.question):
         raise SearchRejected("Search is blocked for a question containing credential-related text. Ask the public question separately.")
     instruments = [PUBLIC_INSTRUMENTS[symbol] for symbol in sorted(ctx.public_instruments)][:5]
     instrument_terms = {word for name in instruments for word in WORDS.findall(name.casefold())}
     macro_terms = terms_from_text(PUBLIC_MACRO_QUERY + " Federal Reserve BEA BLS GDP interest rates CPI")
     has_macro = bool(MACRO.search(ctx.question))
     approved = instrument_terms | macro_terms if has_macro else instrument_terms
-    query = scoped_query(ctx.question, proposal, extra_terms=approved)
+    query = scoped_query(ctx.question, proposal, extra_terms=approved) or literal_public_topic(ctx.question, proposal)
     if query:
-        return query
+        try:
+            return public_query(query)
+        except GatewayDenied as error:
+            raise SearchRejected(str(error)) from error
 
-    if not ctx.search_expanded:
-        ctx.search_expanded = True
-        clauses = public_clauses(ctx.question)
-        if has_macro:
-            clauses.append(PUBLIC_MACRO_QUERY)
-            ctx.search_ideas.append(PUBLIC_MACRO_QUERY)
-        if not clauses and instruments and re.search(r"\b(?:news|headlines)\b|新闻|头条", ctx.question, re.I):
-            clauses = ["recent public market news"]
-        if ctx.expand_public_search and (clauses or instruments):
-            try:
-                # The proposed query is deliberately omitted from this isolated call.
-                async with asyncio.timeout(8):
-                    ideas = await ctx.expand_public_search([clause[:220] for clause in clauses[:6]], instruments)
-            except (TimeoutError, ValueError, RuntimeError):
-                ideas = []
-            allowed_numbers = public_terms(ctx.question) | instrument_terms
-            for idea in ideas[:4]:
-                words = query_words(idea)
-                if words and all(not any(char.isdigit() for char in word) or word in allowed_numbers for word in words):
-                    ctx.search_ideas.append(" ".join(words))
-
-    expanded_terms = terms_from_text(" ".join(ctx.search_ideas))
-    query = scoped_query(ctx.question, proposal, extra_terms=approved | expanded_terms)
+    search_ideas = [PUBLIC_MACRO_QUERY] if has_macro else []
+    expanded_terms = terms_from_text(" ".join(search_ideas))
+    query = scoped_query(ctx.question, proposal, extra_terms=approved | expanded_terms) or approved_rewrite(proposal, search_ideas)
     if query:
-        return query
+        try:
+            return public_query(query, Classification.PUBLIC_REWRITE)
+        except GatewayDenied as error:
+            raise SearchRejected(str(error)) from error
     suggestions = [
-        query for idea in ctx.search_ideas
-        if (query := scoped_query(ctx.question, idea, extra_terms=approved | expanded_terms))
+        query for idea in search_ideas
+        if (query := approved_rewrite(idea, search_ideas))
     ][:3]
     raise SearchRejected(
         "Search must use approved public wording. Use a suggested query or simplify the public keywords; "
@@ -449,7 +444,7 @@ async def web_search(ctx: ToolContext, args: SearchArgs) -> ToolResult:
     window = f"past {args.days} days" if args.days is not None else "no publication-date filter"
     warnings = [data.warning] if data.warning else []
     if not sources:
-        warnings.append("Exa returned no usable public sources for this query.")
+        warnings.append(NO_PUBLIC_SEARCH_RESULTS)
     return ToolResult(
         sources, [f"Exa web search: {window}; {len(sources)} ranked sources. Public query: {query}."], warnings,
     )
@@ -473,28 +468,3 @@ async def fetch(ctx: ToolContext, args: FetchArgs) -> ToolResult:
     })
     return ToolResult([args.source_id], notes=[f"Page excerpt for {args.source_id}."],
                       warnings=[result.warning] if result.warning else [])
-
-
-@dataclass(frozen=True)
-class Tool:
-    args: type[Args]
-    description: str
-    handler: Callable[..., Awaitable[ToolResult]]
-    seconds: float = 24
-
-    def schema(self, name: str) -> dict:
-        return {"type": "function", "function": {
-            "name": name, "description": self.description, "parameters": self.args.model_json_schema(),
-        }}
-
-
-TOOLS = {
-    "get_local_datetime": Tool(ClockArgs, "Read the current date, time and weekday from the local clock. Default America/Chicago; set the requested IANA time zone.", local_time, 2),
-    "get_portfolio": Tool(PortfolioArgs, "Read actual local holdings and cost basis. Specify named symbols if relevant.", holdings),
-    "get_transactions": Tool(TransactionArgs, "Read recorded BUY and SELL history, including chronological milestones. Call with {} for the whole ledger. Optional symbols is an array of ticker strings, and optional limit is an integer from 1 to 12.", transactions),
-    "get_current_valuations": Tool(PortfolioArgs, "Get current daily prices, position value and unrealized P&L for local holdings.", current_values),
-    "get_market_history": Tool(HistoryArgs, "Get daily closes for named tickers. For N trading days use days=N and unit=completed_sessions; use calendar_days only for elapsed calendar days.", history),
-    "get_economic_events": Tool(EventArgs, "Get official Fed, BLS and BEA events for the requested past and future days.", calendar, 27),
-    "web_search": Tool(SearchArgs, "Search public web pages across any topic. Use short public keywords; the adapter can validate translated wording. Omit days for unrestricted publication dates or set days from 1 to 90 for recency.", web_search),
-    "web_fetch": Tool(FetchArgs, "Retrieve a page excerpt through local MCP Fetch after web search, using one ranked source ID from this turn.", fetch),
-}

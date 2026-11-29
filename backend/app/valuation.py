@@ -6,7 +6,7 @@ from .exchange import market_sessions
 from .market import MarketDataService
 from .market_models import MarketHistory
 from .portfolio import PortfolioLedger, Split, ledger_events, replay_portfolio
-from .schemas import PortfolioHistory, PortfolioPoint, PortfolioValuation, Transaction
+from .schemas import PortfolioHistory, PortfolioPeriod, PortfolioPoint, PortfolioValuation, Transaction
 
 
 def _load_histories(
@@ -84,13 +84,15 @@ def portfolio_history(
     histories = _load_histories(eligible, market, end)
     sessions = market_sessions(start, min(end, market.today()))
     bars = {
-        symbol: {bar.date: bar.close for bar in history.bars if bar.is_final}
+        symbol: {bar.date: bar for bar in history.bars if bar.is_final}
         for symbol, history in histories.items()
     }
     ledger = PortfolioLedger()
     events = iter(ledger_events(eligible, _splits(histories)))
     event = next(events, None)
     points = []
+    opening_cash = None
+    latest_quote_update = None
     now = market.clock()
     for session in sessions:
         if not session.is_final(now):
@@ -101,17 +103,32 @@ def portfolio_history(
                 break
             ledger.apply(event)
             event = next(events, None)
+        if opening_cash is None:
+            opening_cash = (ledger.buy_cash, ledger.sell_cash)
         with localcontext() as context:
             context.prec = 64
             value = Decimal(0)
             for symbol, holding in ledger.holdings.items():
                 if holding.shares == 0:
                     continue
-                price = bars[symbol].get(session.date)
-                if price is None:
+                bar = bars[symbol].get(session.date)
+                if bar is None:
                     value = None
                     break
-                value += holding.value_at(price)
+                value += holding.value_at(bar.close)
+                if latest_quote_update is None or bar.updated_at > latest_quote_update:
+                    latest_quote_update = bar.updated_at
         points.append(PortfolioPoint(date=session.date, market_value=value))
 
-    return PortfolioHistory(points=points, warnings=_warnings(histories))
+    period = None
+    if len(points) >= 2 and points[0].market_value is not None and points[-1].market_value is not None:
+        first, last = points[0], points[-1]
+        with localcontext() as context:
+            context.prec = 64
+            buys = ledger.buy_cash - opening_cash[0]
+            sells = ledger.sell_cash - opening_cash[1]
+            period = PortfolioPeriod(start=first.date, end=last.date, start_value=first.market_value,
+                                     end_value=last.market_value, buy_cash=buys, sell_cash=sells,
+                                     trade_adjusted_change=last.market_value - first.market_value - buys + sells)
+    return PortfolioHistory(points=points, warnings=_warnings(histories), period=period,
+                            quote_updated_at=latest_quote_update)

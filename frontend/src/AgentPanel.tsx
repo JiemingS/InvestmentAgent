@@ -1,8 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { quoteTime } from './format'
 import { request } from './api'
+import type { PortfolioHistory } from './api'
 import QuickPrompts from './QuickPrompts'
+import { publishWorkflow, RequestStatus, requestProgress } from './AgentStatus'
+import type { WorkflowStatus } from './AgentStatus'
+
+const PortfolioValueChart = lazy(() => import('./PortfolioValueChart'))
 
 type Activity = {
   id: number
@@ -37,23 +42,30 @@ type Answer = {
   sections: { title: string; items: { text: string; citations: string[] }[] }[]
   sources: Source[]
   warnings: string[]
+  portfolio_chart?: PortfolioHistory | null
+  workflow?: WorkflowStatus | null
   synthesis_input?: { id: string; title: string; data: string; excerpt_origin: string | null; untrusted_excerpt: string }[]
 }
 
 type StreamEvent =
   | { type: 'activity'; activity: Activity }
+  | { type: 'workflow'; workflow: WorkflowStatus }
   | { type: 'result'; result: Answer }
   | { type: 'error'; message: string }
   | { type: 'waiting' }
 
 type Turn = {
   id: string
+  workflow?: WorkflowStatus
   question: string
   created_at: string
   status: 'pending' | 'complete' | 'failed' | 'interrupted'
   activity: Activity[]
   result: Answer | null
   error: string | null
+  workflow_enabled?: boolean
+  retired?: boolean
+  pending_approval?: string | null
   prior_attempts?: Pick<Turn, 'status' | 'activity' | 'result' | 'error'>[]
 }
 
@@ -69,8 +81,14 @@ const toolLabels: Record<string, string> = {
   get_current_valuations: 'Current valuations',
   get_market_history: 'Market history',
   get_economic_events: 'Official economic calendars',
-  web_search: 'Exa news search',
-  web_fetch: 'MCP page fetch',
+  web_search: 'Exa web search',
+  web_fetch: 'Public page fetch',
+  get_portfolio_history: 'Portfolio history',
+  get_portfolio_performance: 'Portfolio performance',
+  research_news: 'News research',
+  get_prediction_markets: 'Prediction markets',
+  verify_public_sources: 'Supplemental public search',
+  synthesize_research: 'Research synthesis',
   unknown_tool: 'Unrecognized tool',
 }
 
@@ -82,11 +100,11 @@ const example = 'Analyze my current VOO and QQQM holdings. Use recent daily pric
 
 async function receive(
   conversation: string,
-  turn: Pick<Turn, 'id' | 'question'>,
+  turn: Pick<Turn, 'id' | 'question'> & { approval?: boolean },
   signal: AbortSignal,
   onEvent: (event: StreamEvent) => void,
 ) {
-  const response = await fetch('/api' + api + '/' + conversation + '/messages?stream=true', {
+  const response = await fetch('/api' + api + '/' + conversation + '/messages?stream=true&events=v1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(turn),
@@ -122,11 +140,15 @@ async function receive(
   }
 }
 
-function AnswerView({ turn, answer }: { turn: string; answer: Answer }) {
+function AnswerView({ turn, answer, question }: { turn: string; answer: Answer; question: string }) {
+  const chinese = /[\u3400-\u9fff]/.test(question)
+  const chart = answer.portfolio_chart
+  const showChart = chart?.points.some(point => point.market_value !== null)
   return <>
     <p className="muted">
-      {answer.model} · {quoteTime(answer.completed_at)}
-      {answer.status === 'partial' ? ' · Partial evidence' : answer.status === 'unavailable' ? ' · Evidence unavailable' : ''}
+      {chinese && answer.model === 'deterministic' ? '本地计算' : answer.model} · {quoteTime(answer.completed_at)}
+      {answer.status === 'partial' ? (chinese ? ' · 部分数据可用' : ' · Partial evidence') :
+        answer.status === 'unavailable' ? (chinese ? ' · 暂无可用数据' : ' · Evidence unavailable') : ''}
     </p>
     {answer.sections.map(section => <section className="agent-answer-section" key={section.title}>
       <h3>{section.title}</h3>
@@ -137,23 +159,32 @@ function AnswerView({ turn, answer }: { turn: string; answer: Answer }) {
     </section>)}
     {answer.direct_answer && <p className="agent-direct research-copy">{answer.direct_answer}</p>}
     {!answer.sections.length && !answer.direct_answer && <p className="research-copy">No source-backed answer is available for this request.</p>}
+    {chart && showChart && <section className="agent-answer-section">
+      <h3>{chinese ? '历史市值曲线' : 'Historical portfolio market value'}</h3>
+      <div className="chart-frame">
+        <Suspense fallback={<p className="chart-placeholder muted">{chinese ? '正在加载图表…' : 'Loading chart…'}</p>}>
+          <PortfolioValueChart history={chart} chinese={chinese} />
+        </Suspense>
+      </div>
+    </section>}
     {answer.warnings.length > 0 && <section className="agent-answer-section">
-      <h3>Source limitations</h3>
+      <h3>{chinese ? '数据限制' : 'Source limitations'}</h3>
       <ul>{answer.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
     </section>}
     {answer.sources.length > 0 && <section className="agent-answer-section">
-      <h3>Sources and freshness</h3>
+      <h3>{chinese ? '数据来源与更新时间' : 'Sources and freshness'}</h3>
       <ul className="agent-sources">{answer.sources.map(source => <li key={source.id} id={'agent-source-' + turn + '-' + source.id}>
         <strong>[{source.id}] {source.url
           ? <a href={source.url} target="_blank" rel="noreferrer">{source.title}</a> : source.title}</strong>
         <p className="muted">
-          {source.stale ? 'Stale or incomplete · ' : ''}
-          {source.observed_at && <>{source.kind === 'news' ? 'Published' : source.kind === 'calendar' ? 'Scheduled' : 'As of'} {quoteTime(source.observed_at)} · </>}
-          {source.kind === 'calendar' ? 'Verified' : 'Retrieved'} {quoteTime(source.retrieved_at)}
+          {source.stale ? (chinese ? '可能过期或不完整 · ' : 'Stale or incomplete · ') : ''}
+          {source.observed_at && <>{source.kind === 'news' ? (chinese ? '发布' : 'Published') :
+            source.kind === 'calendar' ? (chinese ? '预约时间' : 'Scheduled') : (chinese ? '截至' : 'As of')} {quoteTime(source.observed_at)} · </>}
+          {chinese ? '更新' : source.kind === 'calendar' ? 'Verified' : 'Retrieved'} {quoteTime(source.retrieved_at)}
           {source.fetched_at && <> · Page fetched {quoteTime(source.fetched_at)}</>}
         </p>
         {source.fetch_error && <p className="muted">{source.fetch_error}</p>}
-        {source.excerpt && <details><summary>{source.fetched_at ? 'MCP Fetch page excerpt' : 'Exa search excerpt'}</summary>
+        {source.excerpt && <details><summary>{source.fetched_at ? 'Public page excerpt' : 'Exa search excerpt'}</summary>
           {source.fetched_url && source.fetched_url !== source.url &&
             <a href={source.fetched_url} target="_blank" rel="noreferrer">Retrieved page</a>}
           <p className="research-copy">{source.excerpt}</p>
@@ -303,7 +334,7 @@ export default function AgentPanel() {
     } catch (reason) { setError(errorText(reason)) }
   }
 
-  async function send(text: string, { retry, preserveDraft = false }: { retry?: Turn; preserveDraft?: boolean } = {}) {
+  async function send(text: string, { retry, approval, preserveDraft = false }: { retry?: Turn; approval?: boolean; preserveDraft?: boolean } = {}) {
     if (!text || active.current || loading || viewedPending) return
     setError('')
     const controller = new AbortController()
@@ -312,6 +343,7 @@ export default function AgentPanel() {
     let conversation = thread?.id
     let optimistic: Turn | undefined
     let failure: string | null = null
+    let liveWorkflow: WorkflowStatus | undefined
     try {
       if (!conversation) {
         const item = await request<Conversation>(api, { method: 'POST' })
@@ -336,12 +368,19 @@ export default function AgentPanel() {
       } : old)
       if (!retry && !preserveDraft) setQuestion('')
       setPending({ conversation: conversationID, turn: id })
-      await receive(conversationID, { id, question: text }, controller.signal, event => {
+      await receive(conversationID, { id, question: text, approval }, controller.signal, event => {
+        if (event.type === 'workflow' && event.workflow.version === 1 && event.workflow.origin === 'request') {
+          const workflow = event.workflow
+          liveWorkflow = workflow
+          publishWorkflow(workflow)
+          update(turn => ({ ...turn, workflow }))
+        }
         if (event.type === 'activity') update(turn => ({
           ...turn, activity: [...turn.activity.filter(item => item.id !== event.activity.id), event.activity].sort((a, b) => a.id - b.id),
         }))
         if (event.type === 'result') update(turn => ({
-          ...turn, result: event.result, status: event.result.status === 'unavailable' ? 'failed' : 'complete',
+          ...turn, result: event.result, workflow: event.result.workflow ?? turn.workflow,
+          status: event.result.status === 'unavailable' ? 'failed' : 'complete',
         }))
         if (event.type === 'error') {
           failure = event.message
@@ -359,6 +398,10 @@ export default function AgentPanel() {
           if (selected.current === id) {
             if (optimistic && failure && !data.turns.some(turn => turn.id === optimistic?.id)) {
               data.turns.push({ ...optimistic, status: 'failed', error: failure })
+            }
+            const saved = data.turns.find(turn => turn.id === optimistic?.id)
+            if (saved && !saved.result?.workflow && liveWorkflow && liveWorkflow.stage === 'finished') {
+              saved.workflow = liveWorkflow
             }
             setThread(data)
           }
@@ -387,6 +430,8 @@ export default function AgentPanel() {
   const turns = thread?.turns ?? []
   const workingHere = pending?.conversation === thread?.id && pending !== null
   const latestTurn = turns.at(-1)
+  const latestWorkflow = latestTurn?.result?.workflow ?? latestTurn?.workflow
+  const requestActivity = requestProgress(latestWorkflow)
   return <div className="agent-layout">
     <aside className="agent-sidebar" aria-label="Conversation history">
       <button type="button" className="agent-new-chat" disabled={loading}
@@ -408,9 +453,13 @@ export default function AgentPanel() {
       </details>
     </aside>
     <details className="agent-activity-panel">
-      <summary>Agent activity{workingHere ? ' · Running' : ''}</summary>
-      {latestTurn?.error && <p className="muted">{latestTurn.error}</p>}
-      <ToolActivity activity={latestTurn?.activity ?? []} />
+      <summary>Agent activity{workingHere ? ` · ${requestActivity ?? 'Running'}` : ''}</summary>
+      <section aria-label="Current request">
+        <h3>Current request</h3>
+        {latestWorkflow && <RequestStatus workflow={latestWorkflow} />}
+        {latestTurn?.error && <p className="muted">{latestTurn.error}</p>}
+        <ToolActivity activity={latestTurn?.activity ?? []} />
+      </section>
     </details>
     <section className="agent-main" aria-label="Local Agent chat">
       <header className="agent-heading">
@@ -427,21 +476,31 @@ export default function AgentPanel() {
           <div className="agent-response">
             <strong>Local Agent</strong>
             <ToolHistory activity={turn.activity} running={turn.status === 'pending'} />
-            {turn.status === 'pending' && <p className="feedback" role="status">Working on the local analysis…</p>}
+            {turn.status === 'pending' && <p className="feedback" role="status">
+              {requestProgress(turn.workflow) ?? 'Working on the local analysis…'}
+            </p>}
             {turn.error && <p className="feedback error" role="alert">{turn.error}</p>}
-            {turn.result && <AnswerView turn={turn.id} answer={turn.result} />}
+            {turn.result && <AnswerView turn={turn.id} answer={turn.result} question={turn.question} />}
             {!!turn.prior_attempts?.length && <details className="agent-answer-section">
               <summary>Previous attempts</summary>
               {turn.prior_attempts.map((attempt, index) => <section key={index} className="agent-answer-section">
                 <p>Attempt {index + 1} · {attempt.status}</p>
                 {attempt.error && <p className="muted">{attempt.error}</p>}
                 <ToolHistory activity={attempt.activity} />
-                {attempt.result && <AnswerView turn={turn.id + '-attempt-' + index} answer={attempt.result} />}
+                {attempt.result && <AnswerView turn={turn.id + '-attempt-' + index} answer={attempt.result} question={turn.question} />}
               </section>)}
             </details>}
-            {index === turns.length - 1 && (turn.status === 'failed' || turn.status === 'interrupted') &&
-              <button type="button" className="secondary" disabled={sending}
-                onClick={() => void send(turn.question, { retry: turn })}>Retry</button>}
+            {index === turns.length - 1 && (turn.status === 'interrupted' || (turn.status === 'failed' && (!turn.workflow_enabled || !turn.result))) &&
+              (turn.pending_approval ? <>
+                <button type="button" className="secondary" disabled={sending}
+                  onClick={() => void send(turn.question, { retry: turn, approval: true })}>Approve and resume</button>
+                <button type="button" className="secondary" disabled={sending}
+                  onClick={() => void send(turn.question, { retry: turn, approval: false })}>Decline and resume</button>
+              </> :
+                <button type="button" className="secondary" disabled={sending}
+                  onClick={() => void send(turn.question, turn.retired ? { preserveDraft: true } : { retry: turn })}>
+                  {turn.retired ? 'Ask again' : turn.workflow_enabled && turn.status === 'interrupted' ? 'Resume' : 'Retry'}
+                </button>)}
           </div>
         </article>)}
         <div ref={threadEnd} />

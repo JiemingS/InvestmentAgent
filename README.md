@@ -14,7 +14,7 @@ To launch only the development servers from PowerShell, run:
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\dev-start.ps1
 ```
 
-Open [the portfolio](http://127.0.0.1:5173) or [the FastAPI documentation](http://127.0.0.1:8000/docs). The launcher installs locked dependencies and starts both servers on loopback. Stop it with Ctrl+C. Restart it after changing backend code.
+Open [the portfolio](http://127.0.0.1:5173) or [the FastAPI documentation](http://127.0.0.1:8000/docs). The launcher checks ports 8000 and 5173 by default. Use `-BackendPort` and `-FrontendPort` for another local instance with separate database paths. It installs locked dependencies on first use or when dependencies change. It checks local models and starts both servers on loopback. Stop it with Ctrl+C, then launch it again to restart. See [.env.example](.env.example) for environment defaults and optional credentials. Set overrides in the shell that runs the launcher.
 
 ## Ledger and calculations
 
@@ -49,28 +49,50 @@ To back up the database, stop the backend and copy the SQLite file to a private 
 
 - **Local Agent → News Search** sends the public topic or ticker and the selected 7-, 30-, or 90-day window to Exa MCP. It has no access to the transaction ledger. Search results are cached for 30 minutes and page excerpts for one day. When possible, an unavailable provider returns existing excerpts or results with a stale notice.
 - The app can use Exa anonymously, subject to provider limits. Set `EXA_API_KEY` in the backend environment before launching to use your account's quota. [Exa MCP](https://exa.ai/docs/get-started/exa-mcp) · [Exa pricing](https://exa.ai/pricing)
-- The locked backend dependencies install the local MCP Fetch server. **Read page excerpt** sends a cached article's public URL to that server, which enforces its robots and public network restrictions. Some sites block automated retrieval. The app stores short text excerpts, source URLs, and separate publication, search, and page retrieval times. Publisher domain is shown when the search source does not provide a publisher name. Dates absent from source metadata stay blank. [MCP Fetch](https://github.com/modelcontextprotocol/servers/tree/main/src/fetch)
+- **Read page excerpt** uses the backend's public fetch gateway. It checks robots rules, validates each HTTPS destination and redirect, and connects only to a checked public IP. Sites can still decline automated retrieval. The app stores short excerpts, source URLs, and separate publication, search, and retrieval times.
 - The API docs cover `/api/events`, `/api/events/refresh`, `/api/events/bls/import`, `/api/research/recent`, `/api/research/search`, and `/api/research/articles/{article_id}/fetch`.
 
 ## Local Gemma Agent
 
 Start Ollama with `ollama serve` if its desktop app or server is not running. The app connects to the installed `gemma4:31b` model at `http://127.0.0.1:11434`. For a different local port, set `INVESTMENT_OLLAMA_URL` to its literal loopback HTTP origin. Then start the development app and open **Local Agent**. The example button fills a VOO and QQQM question.
 
-- Gemma chooses native read-only tool calls. It can read local holdings and transactions and use the existing valuation, market, calendar, Exa and MCP Fetch services. It has no brokerage, credential, or trading tools.
+- Supervisor plans research for holdings, transactions, valuation, market data, calendars, and public search and retrieval. The research agents call the shared services within their assigned permissions. Synthesis reviews the results before Final Output formats the answer and attaches sources and charts.
 - General questions can receive a direct response without tools or citations. Current data and local records require evidence, and mixed questions combine sourced facts with model interpretation. For current date, time and weekday questions, the local clock defaults to America/Chicago and accepts an explicit IANA time zone.
-- The Agent can use general Exa web search for public verification. It can refine a query and choose MCP Fetch source IDs within the same turn. Date filters are optional. News Search runs separately from the chat and uses Exa's news category.
-- Personal data and chat context stay with the local backend and model. Agent search terms can use the latest question's public clauses, vetted public instrument identifiers from holdings tools, and locally generated translations or synonyms. The isolated expansion call sees only public clauses and approved instrument metadata. It cannot see the proposed query, portfolio amounts or chat history. Unsafe terms are rejected; approved alternatives help Gemma retry. MCP Fetch receives only public URLs resolved from that turn's search results. Planning sees ranked source IDs, domains, publication dates when available, and matching public query terms. It does not receive page instructions or raw excerpts.
-- The tool-disabled synthesis pass writes cited web answers, interpretations and conditional scenarios. It receives bounded, separately labeled Exa search excerpts and MCP Fetch page excerpts. The server renders local factual figures directly and drops answer items with unknown references or unmatched numerical tokens. Citation checks do not independently verify the model's interpretation.
+- The Agent can search public topics across domains through Exa, then fetch by source ID from the same turn. News Search runs separately from chat and uses Exa's news category.
+- Agent search uses the current question's approved public wording or a validated rewrite generated from that public wording alone. Account fields, transaction amounts, prior turns, and ledger-derived ticker lists stay out of search. Valuation can request public ticker and date ranges from Yahoo.
+- The tool-disabled synthesis pass uses bounded search and page excerpts as evidence. The server renders local factual figures directly and drops answer items with unknown references or unmatched numerical tokens.
+
+The [external gateway guide](docs/technical-guide/LANGGRAPH_PHASE_4.md) describes provider capabilities, query handling and the public-fetch boundary.
 - Investment-journey questions use a full-ledger overview and chronological milestones. The answer separates the local timeline, current economic evidence, interpretations, scenarios, and conditional recommendations. If public evidence is insufficient, the Agent can still summarize local records and disclose the economic evidence gap.
 - Trading-session queries use completed exchange sessions, distinct from calendar-day lookbacks. The Agent displays average cost, valuation and whole-portfolio weights when available, and compares price-only changes over matched session dates. Missing quotes, unavailable weights and failed page fetches remain visible.
-- Each turn allows up to six planning rounds, twelve tool attempts, and four page-fetch attempts. The turn deadline is 150 seconds, with separate model and tool time budgets. The chat UI displays streaming activity and can cancel the request.
+- The workflow limits retries and supplemental research. The chat UI streams activity and supports cancellation.
 - The **Local Agent** sidebar creates, restores, renames, and deletes conversations in the separate `.data/agent.sqlite3` database. Reloading restores the selected conversation with original answers and evidence. See [data storage](docs/DATA_STORAGE.md) for paths, retention, context limits, and restart behavior.
 - Use **Quick Prompts → Manage** above the composer to add, edit, delete, or reorder reusable prompts. A prompt button sends its saved body through the normal chat flow while preserving any unsent draft.
 - Use `POST /api/agent/chat` for a JSON result or `POST /api/agent/chat?stream=true` for newline-delimited activity and the final result.
 
 The development server is designed for local use. Portfolio and conversation APIs have no login or authentication layer.
 
+### Agent executor
+
+LangGraph Multi-Agent is the sole executor. Startup opens and migrates the local databases before accepting traffic. An unsupported chat request returns HTTP 422 or a terminal stream error.
+
+The workflow writes checkpoints to `workflow.sqlite3` beside the portfolio database. Use **Resume** in a saved chat to continue the original request after an interruption or supply a pending approval. Saved answers, citations and charts remain readable. Unfinished requests from the retired executor remain in their conversation marked interrupted and can be submitted as new turns.
+
+Install the local News embedding model with `ollama pull bge-m3`. Set `INVESTMENT_EMBEDDING_MODEL` to override it. Inference defaults to one model request at a time. Tune the local queue with `INVESTMENT_INFERENCE_CONCURRENCY`, `INVESTMENT_INFERENCE_QUEUE_TIMEOUT` in seconds, and `INVESTMENT_OLLAMA_CONTEXT_SIZE`.
+
+
+
+## Background refresh
+
+The backend starts Portfolio and Economic refresh jobs after opening its local databases. Startup does not wait for providers. Portfolio warms cached prices, valuation and the standard history chart. Economic refreshes calendars and eligible official readings and prediction-market data. Both jobs share their data services with API and Agent requests.
+
+Set `INVESTMENT_BACKGROUND_ENABLED=0` to disable background refresh while keeping refreshes triggered by user requests. News is fetched on demand. The [background refresh guide](docs/technical-guide/LANGGRAPH_PHASE_5.md) lists interval and cache settings.
+
+Open **Agent status** in the lower-right corner from any view to see chat and background tasks separately, pending approvals, Ollama connectivity, configured models, and the inference queue. In chat, **Agent activity** shows the current turn’s tool details and data freshness. The [status API guide](docs/technical-guide/LANGGRAPH_PHASE_6.md) describes the events and polling endpoint.
+
 ## Verification
+
+See the [Phase 9 verification report](docs/technical-guide/LANGGRAPH_PHASE_9.md) for the real Ollama and Chrome checks.
 
 ```powershell
 uv --directory backend run --locked pytest
@@ -81,6 +103,8 @@ npm.cmd --prefix frontend test
 ```
 
 The Quick Prompts browser tests use an installed Chrome executable. Set `CHROME_PATH` to override its location.
+
+The [Phase 7 verification report](docs/technical-guide/LANGGRAPH_PHASE_7.md) records the local Ollama measurements, the supplemental research fixes, and the remaining limitations.
 
 ## Open integrations
 

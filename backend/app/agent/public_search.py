@@ -1,6 +1,8 @@
 import re
 import unicodedata
 
+from ..gateway import Classification, GatewayDenied, PublicQuery, has_credentials, public_query
+
 WORDS = re.compile(r"[^\W_]+", re.UNICODE)
 CLAUSES = re.compile(
     r"[,;!?\n，；？！。]|(?<=\.)\s+|\band\s+(?=(?:find|search|look\s+up|research|check|summarize)\b)",
@@ -16,7 +18,7 @@ PRIVATE = re.compile(
     re.I,
 )
 PRIVATE_NUMBER = re.compile(r"\d{5,}|\d[.,]\d")
-SECRET = re.compile(r"\b(?:password|passcode|credential\w*|access\s+token|api[ -]?key|ssn|bearer|secret)\b|密码|密钥|令牌", re.I)
+SECRET = re.compile(r"\b(?:password|passcode|credential\w*|access\s+token|api[ -]?key|ssn|bearer|secret\s+(?:key|token))\b|密码|密钥|令牌", re.I)
 JOURNEY = re.compile(r"\b(?:my|our)\s+(?:investment|investing|trading)\s+(?:journey|history)\b|我的投资(?:历程|历史)", re.I)
 MACRO = re.compile(r"\b(?:current|recent|latest)\s+(?:economic (?:environment|conditions|outlook)|macroeconomic (?:environment|conditions|outlook))\b|(?:当前|近期|最新)(?:宏观|经济环境)", re.I)
 PUBLIC_MACRO_QUERY = "economic outlook inflation employment monetary policy"
@@ -75,3 +77,36 @@ def scoped_query(question: str, proposed: str, *, extra_terms: set[str] | None =
     if not set(words) & (terms - HELPERS - FILLER):
         return None
     return " ".join(word for word in words if word not in FILLER)
+
+
+def open_public_clauses(question: str) -> list[PublicQuery]:
+    if has_credentials(question):
+        return []
+    clean = unicodedata.normalize("NFKC", question).casefold()
+    candidates = []
+    for clause in re.split(r"[;；!！?？。\n]|(?<=\.)\s+", clean):
+        try:
+            candidates.append(public_query(clause))
+        except GatewayDenied:
+            continue
+    return candidates
+
+
+def literal_public_topic(question: str, proposed: str) -> PublicQuery | None:
+    """A literal topic may retain punctuation, public dates, and nonfinancial vocabulary."""
+    try:
+        candidate = public_query(proposed.casefold())
+    except GatewayDenied:
+        return None
+    pattern = r"(?<![a-z0-9])" + re.escape(candidate) + r"(?![a-z0-9])"
+    if any(re.search(pattern, clause) for clause in open_public_clauses(question)):
+        return candidate
+    return None
+
+
+def approved_rewrite(proposed: str, ideas: list[str]) -> PublicQuery | None:
+    try:
+        query = public_query(proposed.casefold(), Classification.PUBLIC_REWRITE)
+    except GatewayDenied:
+        return None
+    return query if query in ideas else None

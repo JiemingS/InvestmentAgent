@@ -1,6 +1,7 @@
 import asyncio
 import calendar
 import json
+import math
 import re
 from datetime import UTC, date, datetime, timedelta
 from time import monotonic
@@ -8,9 +9,13 @@ from time import monotonic
 import httpx
 from pydantic import BaseModel
 
+from ..agent.public_search import FILLER, WORDS
+from ..gateway import Classification, GATEWAY, public_query
+from ..observability import note_cache
 from .models import Event
 
 SEARCH_URL = "https://gamma-api.polymarket.com/public-search"
+HISTORY_URL = "https://clob.polymarket.com/prices-history"
 CACHE_SECONDS = 300
 RETRY_SECONDS = 30
 MONTHS = tuple(calendar.month_name)[1:]
@@ -39,6 +44,81 @@ class PredictionResult(BaseModel):
     matches: dict[str, list[PredictionMarket]]
     checked_at: datetime | None = None
     unavailable: bool = False
+
+
+class PricePoint(BaseModel):
+    at: datetime
+    probability: float
+
+
+class EventMarket(PredictionMarket):
+    status: str
+    liquidity: float | None = None
+    volume: float | None = None
+    end_date: date | None = None
+    criteria: str | None = None
+    token: str | None = None
+    history_outcome: str | None = None
+    history: list[PricePoint] | None = None
+
+
+class EventPrediction(BaseModel):
+    markets: list[EventMarket]
+    checked_at: datetime
+    unavailable: bool = False
+
+
+def _number(value) -> float | None:
+    try:
+        result = float(value)
+        return result if math.isfinite(result) and result >= 0 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _market_words(text: str) -> tuple[str, ...]:
+    return tuple(word for word in WORDS.findall(text.casefold()) if word not in FILLER)
+
+
+def exact_event_markets(query: str, items: list[dict]) -> list[EventMarket]:
+    target = _market_words(query)
+    matches = {}
+    for event in items:
+        if not isinstance(event, dict) or event.get("archived"):
+            continue
+        slug = event.get("slug")
+        if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9-]+", slug):
+            continue
+        event_match = target in {_market_words(str(event.get("title", ""))), _market_words(slug)}
+        for market in event.get("markets") or []:
+            if not isinstance(market, dict) or market.get("archived"):
+                continue
+            title = market.get("question")
+            if not isinstance(title, str) or not (event_match or target == _market_words(title)):
+                continue
+            outcomes = _outcomes(market)
+            if not outcomes:
+                continue
+            token_ids = market.get("clobTokenIds", [])
+            try:
+                token_ids = json.loads(token_ids) if isinstance(token_ids, str) else token_ids
+            except ValueError:
+                token_ids = []
+            index = next((i for i, outcome in enumerate(outcomes) if outcome.label.casefold() == "yes"), 0)
+            token = token_ids[index] if isinstance(token_ids, list) and len(token_ids) == len(outcomes) else None
+            token = token if isinstance(token, str) and re.fullmatch(r"[0-9]{1,80}", token) else None
+            status = ("closed" if market.get("closed") is True else "active"
+                      if market.get("active") is True and market.get("closed") is False else "unknown")
+            criteria = market.get("description") or event.get("description")
+            matches.setdefault((slug, title), EventMarket(
+                title=title, url=f"https://polymarket.com/event/{slug}", outcomes=outcomes, status=status,
+                liquidity=_number(market.get("liquidityNum", market.get("liquidity"))),
+                volume=_number(market.get("volumeNum", market.get("volume"))),
+                end_date=_event_date(market.get("endDate") or event.get("endDate")),
+                criteria=criteria[:1500] if isinstance(criteria, str) else None, token=token,
+                history_outcome=outcomes[index].label if token else None,
+            ))
+    return list(matches.values())[:3]
 
 
 def _period(event: Event) -> str:
@@ -141,13 +221,14 @@ def match_markets(event: Event, items: list[dict], period: str) -> list[Predicti
 
 class Polymarket:
     def __init__(self):
-        self.cache: dict[str, tuple[float, datetime, list[dict] | None]] = {}
+        self.cache: dict[tuple[bool, str], tuple[float, datetime, list[dict] | None]] = {}
         self.lock = asyncio.Lock()
 
-    async def _search(self, client: httpx.AsyncClient, query: str) -> tuple[datetime, list[dict] | None]:
+    async def _search(self, client: httpx.AsyncClient, query: str, *, active_only: bool = True) -> tuple[datetime, list[dict] | None]:
         try:
-            response = await client.get(SEARCH_URL, params={
-                "q": query, "limit_per_type": 15, "events_status": "active",
+            response = await GATEWAY.get(client, "polymarket", SEARCH_URL, params={
+                "q": public_query(query, Classification.SERVICE_PARAMETER if active_only else Classification.PUBLIC_USER),
+                "limit_per_type": 15, **({"events_status": "active"} if active_only else {}),
                 "search_profiles": "false", "search_tags": "false",
             })
             response.raise_for_status()
@@ -161,7 +242,61 @@ class Polymarket:
             items = None
         return datetime.now(UTC), items
 
+    async def _cached_searches(self, queries, *, active_only: bool) -> dict[str, tuple[datetime, list[dict] | None]]:
+        async with self.lock, httpx.AsyncClient(timeout=5, limits=httpx.Limits(max_connections=6),
+                                                trust_env=False, follow_redirects=False) as client:
+            now = monotonic()
+            self.cache = {key: value for key, value in self.cache.items() if value[0] > now}
+            missing = [query for query in queries if (active_only, query) not in self.cache]
+            results = await asyncio.gather(*(self._search(client, query, active_only=active_only) for query in missing))
+            for query, (checked, items) in zip(missing, results, strict=True):
+                self.cache[(active_only, query)] = (
+                    monotonic() + (CACHE_SECONDS if items is not None else RETRY_SECONDS), checked, items,
+                )
+            clock = datetime.now(UTC)
+            for query in queries:
+                expiration, checked, items = self.cache[(active_only, query)]
+                expires = clock + timedelta(seconds=max(0, expiration - monotonic()))
+                note_cache(
+                    "prediction_markets", "unavailable" if items is None else "refreshed" if query in missing else "hit",
+                    data_at=checked if items is not None else None, checked_at=checked,
+                    expires_at=expires if items is not None else None,
+                    retry_at=expires if items is None else None,
+                    error_code="market_provider_unavailable" if items is None else None,
+                )
+            return {query: self.cache[(active_only, query)][1:] for query in queries}
+
+    async def for_topic(self, query: str, *, include_history: bool = False) -> EventPrediction:
+        GATEWAY.require("polymarket")
+        query = public_query(query)
+        checked, items = (await self._cached_searches([query], active_only=False))[query]
+        markets = exact_event_markets(query, items or [])
+        if include_history and markets:
+            async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as client:
+                histories = await asyncio.gather(*(self._history(client, market.token) for market in markets))
+            markets = [market.model_copy(update={"history": history})
+                       for market, history in zip(markets, histories, strict=True)]
+        return EventPrediction(markets=markets, checked_at=checked, unavailable=items is None)
+
+    async def _history(self, client: httpx.AsyncClient, token: str | None) -> list[PricePoint] | None:
+        if token is None:
+            return None
+        try:
+            response = await GATEWAY.get(client, "history", HISTORY_URL,
+                                         params={"market": token, "interval": "1w", "fidelity": 360})
+            response.raise_for_status()
+            values = {}
+            for row in response.json()["history"]:
+                price = _number(row.get("p"))
+                if price is not None and price <= 1:
+                    at = datetime.fromtimestamp(int(row["t"]), UTC)
+                    values[at] = PricePoint(at=at, probability=price)
+            return [values[at] for at in sorted(values)[-30:]]
+        except (httpx.HTTPError, AttributeError, ValueError, KeyError, TypeError, OSError, OverflowError):
+            return None
+
     async def for_events(self, events: list[Event], today: date) -> PredictionResult:
+        GATEWAY.require("polymarket")
         queries: dict[str, list[tuple[Event, str]]] = {}
         decision_dates = {
             event.end_date for event in events
@@ -181,23 +316,17 @@ class Polymarket:
         if not queries:
             return PredictionResult(matches={})
 
-        async with self.lock, httpx.AsyncClient(timeout=5, limits=httpx.Limits(max_connections=6)) as client:
-            now = monotonic()
-            self.cache = {key: value for key, value in self.cache.items() if value[0] > now}
-            missing = [query for query in queries if query not in self.cache]
-            results = await asyncio.gather(*(self._search(client, query) for query in missing))
-            for query, (checked, items) in zip(missing, results, strict=True):
-                self.cache[query] = (monotonic() + (CACHE_SECONDS if items is not None else RETRY_SECONDS), checked, items)
-            matches = {}
-            checks = []
-            unavailable = False
-            for query, targets in queries.items():
-                _, checked, items = self.cache[query]
-                if items is None:
-                    unavailable = True
-                    continue
-                checks.append(checked)
-                for event, period in targets:
-                    if markets := match_markets(event, items, period):
-                        matches[event.id] = markets
-            return PredictionResult(matches=matches, checked_at=min(checks, default=None), unavailable=unavailable)
+        results = await self._cached_searches(queries, active_only=True)
+        matches = {}
+        checks = []
+        unavailable = False
+        for query, targets in queries.items():
+            checked, items = results[query]
+            if items is None:
+                unavailable = True
+                continue
+            checks.append(checked)
+            for event, period in targets:
+                if markets := match_markets(event, items, period):
+                    matches[event.id] = markets
+        return PredictionResult(matches=matches, checked_at=min(checks, default=None), unavailable=unavailable)

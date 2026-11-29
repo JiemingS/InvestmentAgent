@@ -118,7 +118,7 @@ function ResearchArticle({ initial, saved, onSave }: {
     </details>}
     {warning && <p className="chart-note" role="status">{warning}</p>}
     {expanded && article.page_excerpt && <div className="research-excerpt">
-      <p className="muted">MCP Fetch · {article.fetched_at && quoteTime(article.fetched_at)}
+      <p className="muted">Public web fetch · {article.fetched_at && quoteTime(article.fetched_at)}
         {article.fetched_url && <> · <a href={article.fetched_url} target="_blank" rel="noreferrer">Retrieved page</a></>}
       </p>
       <p className="research-copy">{article.page_excerpt}</p>

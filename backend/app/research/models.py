@@ -86,6 +86,6 @@ class SearchResult(BaseModel):
 
 class ArticleResult(BaseModel):
     article: Article
-    provider: str = "MCP Fetch"
+    provider: str = "Public web fetch"
     is_stale: bool = False
     warning: str | None = None

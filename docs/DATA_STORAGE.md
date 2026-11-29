@@ -1,6 +1,6 @@
 # Local data storage
 
-For current architecture, integration setup, and troubleshooting, see the technical guide in [English](technical-guide/TECHNICAL_GUIDE.en.md) or [简体中文](technical-guide/TECHNICAL_GUIDE.zh-CN.md). The Phase 1 audit below is historical. Current chat and Quick Prompts persistence are described under Milestone 5.
+For current architecture, integration setup, and troubleshooting, see the technical guide in [English](technical-guide/TECHNICAL_GUIDE.en.md) or [简体中文](technical-guide/TECHNICAL_GUIDE.zh-CN.md). The Phase 1 audit below is historical. Current chat, Quick Prompts, and Workflow persistence are described below.
 
 ## Phase 1 audit
 
@@ -25,6 +25,19 @@ Schema v2 adds `quick_prompts`, with UUID, title, full prompt text, display orde
 - Schema v1 creates `conversations` and `conversation_turns`. A turn pairs one user message with its assistant response, timestamps, generation state, and original tool activity. The response snapshot includes citation metadata, source text and the exact bounded evidence input passed to synthesis. Validated tool arguments are limited to known noncredential fields. Errors and elapsed milliseconds are saved when available. Failed attempts replaced by a retry are archived in the turn.
 - Conversation records survive app and Ollama restarts. Refreshing news, charts or calendars does not rewrite snapshots. No automatic history purge. Deleting a conversation cascades to its turns and archived attempts in the conversation file. Portfolio entries, market cache and shared research remain in their separate files.
 - The API creates and lists conversations at `/api/agent/conversations`. Fetch, rename and delete use `/api/agent/conversations/{id}`. Send a message to `/api/agent/conversations/{id}/messages` with a client-generated UUID and question. Appending `?stream=true` streams activity and the final result. Repeating a completed UUID with the same question replays the saved result. An interrupted or failed newest turn can retry under its original UUID.
-- A database lease and transaction guard prevent overlapping generation within one conversation. Disconnecting a streamed request marks it interrupted. A crash can leave a pending turn until its three-minute lease expires; opening the chat or attempting another write reconciles it. Interrupted turns retain any recorded activity, but may lack a final answer and citation snapshot.
+- A database lease and transaction guard prevent overlapping generation within one conversation. Disconnecting a streamed request marks it interrupted. The conversation migration marks unfinished requests from the retired executor as interrupted and retains their recorded activity. Completed historical turns remain readable. Interrupted turns retain any recorded activity and may lack a final answer and citation snapshot.
 - Gemma gets at most three completed prior turns, newest first for selection, from the active conversation. The combined allowance is 4,800 characters with each assistant excerpt capped at 900 characters. Retained turns are then sent chronologically. Only direct assistant prose and deterministic local holdings, market and clock facts are reused. Historical webpage excerpts and topic interpretations stay outside the tool-enabled context. External providers receive their existing bounded query or page URL, independent of the transcript.
 - The browser stores the selected conversation UUID and active Agent view in browser storage for reload. Message content is stored in SQLite. To back up the conversation file consistently, stop the backend and copy it along with any other desired databases to a private backup location.
+
+
+## Phase 7.1 Workflow recovery storage
+
+Conversation schema v3 records the selected routing, approval state, and checkpoint deletions pending cleanup. When the default LangGraph executor runs a supported saved chat, it writes a separate `workflow.sqlite3` beside the portfolio database. Task outputs, evidence and synthesis state are local data and can contain private values. The workflow keeps them until the finished transcript is committed or the conversation is removed. A cleanup queue survives interrupted deletion. The next LangGraph startup processes queued deletions.
+
+An OS-owned lock protects the active workflow database. A new process that acquires the lock reconciles interrupted LangGraph messages immediately. The conversation UUID and original message UUID select the saved workflow when the client retries. Use **Resume** in the saved chat or resubmit that UUID with the original question. Completed tasks with persisted writes keep their results. An unfinished read may retry. The [Phase 7.1 report](technical-guide/LANGGRAPH_PHASE_7_1.md) documents the approval flow and recovery tests.
+
+News Agent stores cleaned chunks, content fingerprints, model-tagged vectors, and evidence excerpts in the research database. Changing the local model rebuilds vectors for selected documents on demand. Back up the workflow and conversation databases together after stopping the backend if you need recoverable in-progress workflows.
+
+Conversation schema v4 adds validated task parameters for context-aware LangGraph turns. Up to six completed turns from the active conversation are considered for follow-up resolution. Normalized parameters are served to the local Supervisor and kept out of public search text.
+
+The Windows launcher prints the backend diagnostics log path in `.data`. The global status endpoint reports workflow and background state with diagnostic codes. It omits chat text, evidence and investment values.

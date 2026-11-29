@@ -3,9 +3,17 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from ..schemas import PortfolioHistory
+from ..observability import WorkflowStatus
+
 Question = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1600)]
 EvidenceKind = Literal["portfolio", "market", "calendar", "news", "clock"]
 EvidenceID = Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]{0,2}$")]
+
+
+class ApprovalPending(Exception):
+    def __init__(self, task_id: str):
+        self.task_id = task_id
 
 
 class ChatInput(BaseModel):
@@ -70,26 +78,5 @@ class ChatResult(BaseModel):
     activity: list[ToolActivity]
     warnings: list[str]
     synthesis_input: list[dict] = Field(default_factory=list)
-
-
-class AnalysisItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=12, max_length=720)]
-    citations: list[EvidenceID] = Field(min_length=1, max_length=6)
-
-
-class Synthesis(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    research_answers: list[AnalysisItem] = Field(default_factory=list, max_length=4)
-    interpretations: list[AnalysisItem] = Field(max_length=4)
-    scenarios: list[AnalysisItem] = Field(max_length=2)
-    investment_journey: list[AnalysisItem] = Field(default_factory=list, max_length=4)
-    recommendations: list[AnalysisItem] = Field(default_factory=list, max_length=3)
-
-
-class PublicSearchIdeas(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    queries: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=130)]] = Field(max_length=4)
+    portfolio_chart: PortfolioHistory | None = Field(default=None, exclude_if=lambda value: value is None)
+    workflow: WorkflowStatus | None = Field(default=None, exclude_if=lambda value: value is None)

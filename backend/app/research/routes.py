@@ -3,6 +3,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 
+from ..gateway import GatewayDenied, public_query
+
 from .article_summary import ArticleSummary, SavedArticle
 from .calendar_service import CalendarService
 from .calendars import CalendarError, MAX_CALENDAR_BYTES
@@ -94,9 +96,10 @@ def save_research(
 
 @router.post("/research/search")
 async def search_research(request: Request, data: SearchInput) -> SearchResult:
-    query = " ".join(data.query.split())
-    if len(query) < 2:
-        raise HTTPException(422, "Enter a public financial topic or ticker.")
+    try:
+        query = public_query(data.query)
+    except GatewayDenied as error:
+        raise HTTPException(422, "Enter a public topic without private or credential information.") from error
     service: ResearchService = request.app.state.financial_research
     try:
         return await service.search(query, data.days, force=data.force)
@@ -123,7 +126,7 @@ async def summarize_article(
 ) -> ArticleSummary:
     service: ResearchService = request.app.state.financial_research
     try:
-        return await service.summarize_article(article_id, request.app.state.local_agent.model)
+        return await service.summarize_article(article_id, request.app.state.agent_model)
     except ArticleNotFound as error:
         raise HTTPException(404, str(error)) from error
     except ResearchError as error:

@@ -28,7 +28,8 @@ after(async () => {
   await server?.close()
 })
 
-async function fixture({ prompts = [], chats = [], waitForSend } = {}, testContext) {
+async function fixture({ prompts = [], chats = [], waitForSend, workflowFrames = [], result = answer,
+  systemStatus = { version: 1, executor: 'langgraph', background: [] } } = {}, testContext) {
   const context = await browser.newContext({ viewport: { width: 850, height: 820 } })
   testContext.after(() => context.close())
   const page = await context.newPage()
@@ -40,6 +41,7 @@ async function fixture({ prompts = [], chats = [], waitForSend } = {}, testConte
     const method = route.request().method()
     const body = route.request().postDataJSON()
     const respond = (json, status = 200) => route.fulfill({ json, status })
+    if (pathname === '/api/agent/status') return respond(systemStatus)
     if (pathname === '/api/agent/quick-prompts') {
       if (method === 'GET') return respond(prompts)
       const item = entry(body.title, body.prompt)
@@ -76,13 +78,14 @@ async function fixture({ prompts = [], chats = [], waitForSend } = {}, testConte
     await waitForSend
     current.turns.push({
       id: body.id, question: body.question, created_at: now, status: 'complete',
-      error: null, activity: [tool], result: answer,
+      error: null, activity: [tool], result,
     })
     return route.fulfill({
       contentType: 'application/x-ndjson',
       body: [
+        ...workflowFrames.map(workflow => JSON.stringify({ type: 'workflow', workflow })),
         JSON.stringify({ type: 'activity', activity: tool }),
-        JSON.stringify({ type: 'result', result: answer }),
+        JSON.stringify({ type: 'result', result }),
       ].join('\n') + '\n',
     })
   })
@@ -91,6 +94,101 @@ async function fixture({ prompts = [], chats = [], waitForSend } = {}, testConte
   await quick.getByRole('button', { name: 'Manage' }).waitFor()
   return { page, quick, sent, created: () => created }
 }
+
+test('shows live request status separately from background cache and retains source links', async t => {
+  const cache = { resource: 'calendar_bls', state: 'stale', data_at: now, retry_at: now,
+    error_code: 'calendar_refresh_failed' }
+  const active = {
+    run_id: randomUUID(), version: 1, origin: 'request', executor: 'langgraph',
+    stage: 'supplemental_research', status: 'running', research_round: 1, elapsed_ms: 155,
+    agents: [{ id: 'general-1', agent: 'general', status: 'retrying', attempt: 1, max_attempts: 2,
+      tool: 'web_search', retry_in_ms: 500, error_code: 'temporary_failure', cache: [] }],
+  }
+  const final = { ...active, stage: 'finished', status: 'completed', elapsed_ms: 900,
+    agents: [{ ...active.agents[0], status: 'completed', attempt: 2, retry_in_ms: null,
+      cache: [{ resource: 'search', state: 'refreshed', checked_at: now, expires_at: now }] }],
+  }
+  const { page } = await fixture({
+    workflowFrames: [active, final],
+    systemStatus: { version: 1, executor: 'langgraph', background: [
+      { id: 'economic', origin: 'background', status: 'waiting', last_outcome: 'partial',
+        error_code: 'partial_refresh', next_run_at: now, cache: [cache] },
+    ] },
+    result: { ...answer, workflow: final, direct_answer: null,
+      sections: [{ title: 'Local evidence', items: [{ text: 'The source supports the answer.', citations: ['E1'] }] }],
+      sources: [{ id: 'E1', kind: 'news', title: 'Example source', url: 'https://example.com/public',
+        retrieved_at: now, stale: false }] },
+  }, t)
+  await page.evaluate(() => {
+    const original = window.fetch.bind(window)
+    window.fetch = async (url, options) => {
+      const response = await original(url, options)
+      if (typeof url !== 'string' || !url.includes('/messages?stream=true&events=v1')) return response
+      const lines = (await response.text()).trimEnd().split('\n')
+      const encoder = new TextEncoder()
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(lines[0] + '\n'))
+          window.releaseTestAgentStream = () => {
+            controller.enqueue(encoder.encode(lines.slice(1).join('\n') + '\n'))
+            controller.close()
+          }
+        },
+      }), { status: response.status, headers: response.headers })
+    }
+  })
+  await page.getByText('Agent activity', { exact: true }).click()
+  const dashboard = page.getByRole('complementary', { name: 'Agent system status' })
+  await dashboard.getByRole('button', { name: /Agent status/ }).click()
+  await dashboard.getByText('Background tasks', { exact: true }).click()
+  const background = page.getByRole('region', { name: 'Background tasks' })
+  await background.getByText('Active executor · LangGraph', { exact: true }).waitFor()
+  await background.getByText('Economic · Waiting', { exact: true }).waitFor()
+  await background.getByText('Data freshness', { exact: true }).click()
+  await background.getByText('Calendar bls · Stale data', { exact: true }).waitFor()
+  await dashboard.getByRole('button', { name: /Agent status/ }).click()
+
+  await page.getByLabel('Your question').fill('Search for camera news')
+  await page.getByRole('button', { name: 'Ask Gemma' }).click()
+  const request = page.getByRole('region', { name: 'Current request' })
+  await request.getByText('General · Retrying', { exact: true }).waitFor()
+  await request.getByText('Attempt 1 of 2', { exact: true }).waitFor()
+  await request.getByText('Retry delay 500 ms', { exact: true }).waitFor()
+  assert.equal(await request.getByText('Economic · Waiting', { exact: true }).count(), 0)
+  await page.evaluate(() => window.releaseTestAgentStream())
+  await request.getByText('General · Completed', { exact: true }).waitFor()
+  await request.getByText('Data freshness', { exact: true }).click()
+  await request.getByText('Search · Refreshed', { exact: true }).waitFor()
+  const citation = page.locator('.citation', { hasText: 'E1' })
+  await citation.waitFor()
+  assert.match(await citation.getAttribute('href'), /^#agent-source-.*-E1$/)
+  assert.equal(await page.getByRole('link', { name: 'Example source' }).getAttribute('href'), 'https://example.com/public')
+})
+
+test('keeps concurrent chat and background work visible in the global dashboard', async t => {
+  const running = agent => ({ id: agent, agent, status: 'running', cache: [] })
+  const { page } = await fixture({ systemStatus: {
+    version: 1, executor: 'langgraph',
+    requests: [{ run_id: 'one', stage: 'supplemental_research', status: 'running',
+      agents: [running('portfolio'), running('general')] }],
+    recent: [{ run_id: 'two', stage: 'finished', status: 'failed',
+      agents: [{ ...running('portfolio'), status: 'failed' }] }],
+    background: [{ id: 'economic', status: 'running', cache: [] }],
+    runtime: { connected: true, model: 'gemma4:31b', embedding_model: 'bge-m3', waiting: 2, running: 1, capacity: 1 },
+  } }, t)
+  await page.getByRole('button', { name: 'Settings' }).click()
+  const dashboard = page.getByRole('complementary', { name: 'Agent system status' })
+  const toggle = dashboard.getByRole('button', { name: /Agent status/ })
+  await toggle.click()
+  await dashboard.locator('[data-agent="portfolio"][data-active="true"]').getByText('Chat · Running').waitFor()
+  await dashboard.locator('[data-agent="general"][data-active="true"]').waitFor()
+  await dashboard.locator('[data-agent="economic"][data-active="true"]').getByText('Background · Running').waitFor()
+  await dashboard.getByText('Chat · Supplemental research').waitFor()
+  await dashboard.locator('[data-agent="portfolio"]').getByText('Last chat · Failed').waitFor()
+  await dashboard.getByText('Inference · 1/1 running · 2 queued').waitFor()
+  await toggle.click()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+})
 
 async function visibleTurns(page, count) {
   await page.waitForFunction(expected => document.querySelectorAll('.agent-turn').length === expected, count)

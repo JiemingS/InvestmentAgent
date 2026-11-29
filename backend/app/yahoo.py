@@ -1,10 +1,14 @@
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
+import re
 
+from curl_cffi.requests import Session
 import yfinance as yf
 
+from .gateway import GATEWAY, GatewayDenied
 from .market_models import Action, Bar
 
 
@@ -25,10 +29,38 @@ def _decimal(value) -> Decimal | None:
     return result if result.is_finite() else None
 
 
+MARKET_SYMBOL: ContextVar[str | None] = ContextVar("market_symbol", default=None)
+
+
+class QuoteSession(Session):
+    def request(self, method, url, **kwargs):
+        params = dict(kwargs.get("params") or {})
+        # The public chart endpoint requires no Yahoo account or SDK crumb.
+        params.pop("crumb", None)
+        GATEWAY.yahoo(method, url, MARKET_SYMBOL.get(), params)
+        if set(kwargs) - {"params", "timeout", "allow_redirects"}:
+            raise GatewayDenied("Unsupported market transport options.")
+        self.cookies.clear()
+        self.proxies = {}
+        return super().request(method, url, params=params, timeout=min(kwargs.get("timeout") or 8, 8),
+                               allow_redirects=False)
+
+
+QUOTE_SESSION = QuoteSession(impersonate="chrome", trust_env=False, discard_cookies=True)
+
+
+US_BENCHMARKS = {"^GSPC": "S&P 500", "^DJI": "Dow Jones Industrial Average", "^IXIC": "Nasdaq Composite"}
+
+
 class YahooProvider:
     def fetch(self, symbol: str, start: date, end: date) -> MarketBatch:
-        ticker = yf.Ticker(symbol.replace(".", "-"))
+        if symbol not in US_BENCHMARKS and not re.fullmatch(r"[A-Z][A-Z0-9]{0,5}(?:[.-][A-Z0-9]{1,3})?", symbol):
+            raise ProviderError("Invalid public market symbol.")
+        ticker_symbol = symbol.replace(".", "-")
+        token = MARKET_SYMBOL.set(ticker_symbol)
         try:
+            GATEWAY.require("yahoo")
+            ticker = yf.Ticker(ticker_symbol, session=QUOTE_SESSION)
             frame = ticker.history(
                 start=start.isoformat(),
                 end=(end + timedelta(days=1)).isoformat(),
@@ -69,3 +101,5 @@ class YahooProvider:
             raise
         except Exception as error:
             raise ProviderError(f"Yahoo request failed for {symbol}: {type(error).__name__}.") from error
+        finally:
+            MARKET_SYMBOL.reset(token)

@@ -343,6 +343,13 @@ tbody tr:last-child > * { border-bottom: 0; }
 .agent-activity-panel summary, .agent-history-panel summary { cursor: pointer; font-weight: 600; }
 .agent-activity { padding-left: 18px; overflow-wrap: anywhere; }
 .agent-activity li + li { margin-top: 8px; }
+.agent-activity-panel h3 { font-size: .875rem; margin: 12px 0 4px; }
+.agent-activity-panel section + section { border-top: 1px solid var(--color-border); margin-top: 12px; }
+.agent-status-caption { font-size: .85rem; margin: 4px 0; }
+.agent-status-list { padding: 0; list-style: none; margin: 4px 0; font-size: .85rem; }
+.agent-status-list li + li { margin-top: 8px; }
+.agent-activity-panel small { display: block; overflow-wrap: anywhere; color: var(--color-text-secondary); }
+.agent-cache-details { margin-top: 4px; font-size: .8rem; }
 .agent-new-chat { width: 100%; margin-bottom: 8px; }
 .agent-history { padding: 0; margin: 8px 0 0; overflow-y: auto; list-style: none; }
 .agent-history li { border-radius: 8px; padding: 4px; }
@@ -421,4 +428,67 @@ tbody tr:last-child > * { border-bottom: 0; }
 @media (max-width: 480px) {
   .metrics { grid-template-columns: 1fr; gap: 8px; }
   .metrics > div { padding: 12px 16px; }
+}
+
+.agent-dashboard {
+  --dashboard-gap: 12px;
+  --dashboard-width: 276px;
+  position: fixed;
+  z-index: 4;
+  inset: auto var(--dashboard-gap) var(--dashboard-gap) auto;
+  width: min(var(--dashboard-width), calc(100vw - 24px));
+  background: #121d30;
+  color: #e3eaf5;
+  border: 1px solid #43516a;
+  border-radius: 10px;
+  box-shadow: 0 4px 20px #0004;
+  font-size: .8rem;
+}
+.agent-dashboard-toggle {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; min-height: 40px; text-align: left;
+  padding: 7px 12px; background: transparent; color: #f1d28e;
+}
+.agent-dashboard-toggle small { margin-left: auto; color: #b4c2d8; }
+.agent-dashboard-content { padding: 0 12px 10px; overflow: auto; max-height: calc(100dvh - 72px); }
+.agent-dashboard-content summary { cursor: pointer; }
+.agent-dashboard-content small { display: block; color: #b4c2d8; overflow-wrap: anywhere; }
+.agent-dashboard-content footer { display: grid; gap: 2px; border-top: 1px solid #43516a; margin-top: 7px; padding-top: 7px; }
+.agent-dashboard-rows { list-style: none; padding: 0; margin: 0 0 8px; }
+.agent-dashboard-rows li {
+  display: grid; grid-template-columns: minmax(76px, auto) 1fr; align-items: baseline; gap: 2px 8px;
+  border-left: 2px solid #556275; padding: 3px 5px; color: #aab8cd;
+}
+.agent-dashboard-rows li span:nth-child(2), .agent-dashboard-rows li small { text-align: right; }
+.agent-dashboard-rows li small { grid-column: 2; }
+.agent-dashboard-rows li[data-active="true"] { border-color: var(--agent-accent); color: #f4f7fd; background: #ffffff0a; }
+.agent-dashboard-rows li[data-active="true"] > span:first-child { color: var(--agent-accent); }
+.agent-dashboard [data-failed="true"] { color: #ff9b9b; }
+.agent-dashboard [data-agent="supervisor"] { --agent-accent: #eec56f; }
+.agent-dashboard [data-agent="portfolio"] { --agent-accent: #7cdc9c; }
+.agent-dashboard [data-agent="economic"] { --agent-accent: #74d9d1; }
+.agent-dashboard [data-agent="news"] { --agent-accent: #7dbcff; }
+.agent-dashboard [data-agent="polymarket"] { --agent-accent: #dab2fa; }
+.agent-dashboard [data-agent="general"] { --agent-accent: #ffb57c; }
+.agent-dashboard [data-agent="synthesis"] { --agent-accent: #aebaff; }
+.agent-dashboard [data-agent="final_output"] { --agent-accent: #ffe5b0; }
+@media (min-width: 1050px) {
+  #root:has(.agent-dashboard[data-expanded="true"]) { padding-right: 300px; }
+}
+@media (max-width: 1049px) {
+  #root {
+    height: 100dvh; min-height: 0; overflow: auto;
+    border-bottom: 56px solid transparent;
+  }
+  #root:has(.agent-dashboard[data-expanded="true"]) { border-bottom-width: min(46dvh, 390px); }
+  .primary-nav { height: 100%; max-height: calc(100dvh - 56px); }
+  #root:has(.agent-dashboard[data-expanded="true"]) .primary-nav { max-height: calc(100dvh - min(46dvh, 390px)); }
+  .agent-dashboard-content { max-height: calc(min(46dvh, 390px) - 65px); }
+}
+@media (min-width: 1050px) {
+  #root:not(:has(.agent-dashboard[data-expanded="true"])) {
+    height: 100dvh; min-height: 0; overflow: auto;
+    border-bottom: 56px solid transparent;
+  }
+  #root:not(:has(.agent-dashboard[data-expanded="true"])) .primary-nav { height: calc(100dvh - 56px); }
 }

@@ -7,6 +7,8 @@ from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
+
+from ..gateway import GATEWAY, GatewayDenied
 from bs4 import BeautifulSoup
 from icalendar import Calendar
 
@@ -286,6 +288,7 @@ def parse_bls(data: bytes, checked: datetime) -> list[Event]:
 
 async def _download(client: httpx.AsyncClient, source: str, *, accept: str = "text/html") -> bytes:
     try:
+        GATEWAY.validate_get("calendar", source)
         async with client.stream("GET", source, headers={"Accept": accept}, follow_redirects=False) as response:
             if response.status_code != 200:
                 raise CalendarError(f"Official source returned HTTP {response.status_code}.")
@@ -295,16 +298,20 @@ async def _download(client: httpx.AsyncClient, source: str, *, accept: str = "te
                 if len(content) > MAX_CALENDAR_BYTES:
                     raise CalendarError("Official source response exceeded 2 MB.")
             return bytes(content)
-    except httpx.HTTPError as error:
+    except (httpx.HTTPError, GatewayDenied) as error:
         raise CalendarError("The official source could not be reached.") from error
 
 
 class OfficialCalendars:
     def __init__(self, bls_contact: str | None = None):
-        self.user_agent = "PersonalInvestmentAgent/1.0" + (f" (contact: {bls_contact})" if bls_contact else "")
+        self.bls_contact = bls_contact if bls_contact and re.fullmatch(r"[\w.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", bls_contact) else None
 
     async def load(self, agency: Agency, checked: datetime) -> CalendarBatch:
-        async with httpx.AsyncClient(timeout=8, headers={"User-Agent": self.user_agent}) as client:
+        user_agent = "PersonalInvestmentAgent/1.0"
+        if agency == Agency.BLS and self.bls_contact:
+            user_agent += f" (contact: {self.bls_contact})"
+        async with httpx.AsyncClient(timeout=8, headers={"User-Agent": user_agent},
+                                     trust_env=False, follow_redirects=False) as client:
             if agency == Agency.BLS:
                 try:
                     return CalendarBatch(parse_bls(await _download(client, BLS, accept="text/calendar"), checked))
