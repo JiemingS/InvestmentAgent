@@ -421,12 +421,12 @@ async def _public_search_query(ctx: ToolContext, proposal: str) -> str:
     )
 
 
-async def web_search(ctx: ToolContext, args: SearchArgs) -> ToolResult:
+async def web_search(ctx: ToolContext, args: SearchArgs, *, include: Callable[[Article], bool] | None = None) -> ToolResult:
     query = await _public_search_query(ctx, args.query)
     data = await ctx.research.search(query, args.days, force=False, news_only=False)
     sources = []
     previous = {article_id: source for source, article_id in ctx.article_ids.items()}
-    for article in data.articles[:6]:
+    for article in [item for item in data.articles if include is None or include(item)][:6]:
         source = previous.get(article.id)
         if source is None:
             source = ctx.add(

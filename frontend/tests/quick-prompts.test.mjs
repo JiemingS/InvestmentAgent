@@ -110,7 +110,10 @@ test('shows live request status separately from background cache and retains sou
   }
   const { page } = await fixture({
     workflowFrames: [active, final],
-    systemStatus: { version: 1, executor: 'langgraph', background: [
+    systemStatus: { version: 1, executor: 'langgraph', recent: [
+      { ...final, run_id: 'previous', status: 'failed',
+        agents: [{ id: 'synthesis', agent: 'synthesis', status: 'failed', cache: [] }] },
+    ], background: [
       { id: 'economic', origin: 'background', status: 'waiting', last_outcome: 'partial',
         error_code: 'partial_refresh', next_run_at: now, cache: [cache] },
     ] },
@@ -128,7 +131,7 @@ test('shows live request status separately from background cache and retains sou
       const encoder = new TextEncoder()
       return new Response(new ReadableStream({
         start(controller) {
-          controller.enqueue(encoder.encode(lines[0] + '\n'))
+          window.startTestAgentStream = () => controller.enqueue(encoder.encode(lines[0] + '\n'))
           window.releaseTestAgentStream = () => {
             controller.enqueue(encoder.encode(lines.slice(1).join('\n') + '\n'))
             controller.close()
@@ -146,10 +149,15 @@ test('shows live request status separately from background cache and retains sou
   await background.getByText('Economic · Waiting', { exact: true }).waitFor()
   await background.getByText('Data freshness', { exact: true }).click()
   await background.getByText('Calendar bls · Stale data', { exact: true }).waitFor()
-  await dashboard.getByRole('button', { name: /Agent status/ }).click()
+  await dashboard.getByText('Last chat · Failed').first().waitFor()
 
   await page.getByLabel('Your question').fill('Search for camera news')
   await page.getByRole('button', { name: 'Ask Gemma' }).click()
+  await dashboard.getByText('Chat · Planning').waitFor()
+  assert.equal(await dashboard.getByText('Last chat · Failed').count(), 0)
+  await page.waitForFunction(() => typeof window.startTestAgentStream === 'function')
+  await page.evaluate(() => window.startTestAgentStream())
+  await dashboard.getByText('Chat · Retrying').waitFor()
   const request = page.getByRole('region', { name: 'Current request' })
   await request.getByText('General · Retrying', { exact: true }).waitFor()
   await request.getByText('Attempt 1 of 2', { exact: true }).waitFor()
@@ -157,6 +165,8 @@ test('shows live request status separately from background cache and retains sou
   assert.equal(await request.getByText('Economic · Waiting', { exact: true }).count(), 0)
   await page.evaluate(() => window.releaseTestAgentStream())
   await request.getByText('General · Completed', { exact: true }).waitFor()
+  await dashboard.locator('[data-agent="general"]').getByText('Last chat · Completed').waitFor()
+  assert.equal(await dashboard.getByText('Last chat · Failed').count(), 0)
   await request.getByText('Data freshness', { exact: true }).click()
   await request.getByText('Search · Refreshed', { exact: true }).waitFor()
   const citation = page.locator('.citation', { hasText: 'E1' })
@@ -184,7 +194,7 @@ test('keeps concurrent chat and background work visible in the global dashboard'
   await dashboard.locator('[data-agent="general"][data-active="true"]').waitFor()
   await dashboard.locator('[data-agent="economic"][data-active="true"]').getByText('Background · Running').waitFor()
   await dashboard.getByText('Chat · Supplemental research').waitFor()
-  await dashboard.locator('[data-agent="portfolio"]').getByText('Last chat · Failed').waitFor()
+  assert.equal(await dashboard.getByText('Last chat · Failed').count(), 0)
   await dashboard.getByText('Inference · 1/1 running · 2 queued').waitFor()
   await toggle.click()
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')

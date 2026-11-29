@@ -37,6 +37,7 @@ class Task(BaseModel):
     seconds: float = Field(default=30, gt=0, le=180)
     attempts: int = Field(default=1, ge=1, le=3)
     search_calls: int = Field(default=0, ge=0, le=12)
+    public_query: str | None = Field(default=None, max_length=220)
 
 
 class Outcome(TypedDict):
@@ -97,6 +98,7 @@ class ResearchHooks:
     on_task: Callable[["TaskProgress"], None] | None = None
     on_supplement: Callable[[Task, int], None] | None = None
     run_task: Callable[[Task, dict], Awaitable[dict | None]] | None = None
+    select_followups: Callable[[State, list[Task]], Awaitable[list[str]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -138,7 +140,7 @@ def initial_state(tasks: list[Task], *, seconds: float = 150, searches: int = 12
             raise ValueError("Workflow dependencies must be known and acyclic.")
         remaining -= ready
     return {
-        "version": 1, "tasks": [task.model_dump(mode="json") for task in tasks],
+        "version": 1, "tasks": [task.model_dump(mode="json", exclude_none=True) for task in tasks],
         "deadline": time() + seconds, "searches_remaining": searches,
         "parallelism": parallelism, "outcomes": {}, "approvals": {}, "awaiting": None, "ready": [],
         "research_enabled": max_research_rounds is not None, "max_research_rounds": max_research_rounds or 0,
@@ -218,13 +220,20 @@ async def review_research(state: State, runtime: Runtime[Context]) -> dict:
         elif runtime.context.get("deadline", state["deadline"]) - time() <= 3:
             stop = "deadline"
         else:
+            if hooks.select_followups:
+                selected = set(await hooks.select_followups(
+                    {**state, "deadline": runtime.context.get("deadline", state["deadline"])}, candidates))
+                candidates = [task for task in candidates if task.id in selected]
+                if not candidates:
+                    return {"followup_accepted": [], "followup_stop": None}
             admitted: list[Task] = []
             searches = state["searches_remaining"]
             capacity = min(state["parallelism"], 12 - len(state["tasks"]))
             for task in candidates:
                 cost = task.search_calls * task.attempts
                 if cost <= searches and task.id not in existing:
-                    admitted.append(task)
+                    query = state.get("synthesis_state", {}).get("followup_queries", {}).get(task.id)
+                    admitted.append(task.model_copy(update={"public_query": query}) if query else task)
                     existing.add(task.id)
                     searches -= cost
                     if len(admitted) == capacity:
@@ -235,7 +244,7 @@ async def review_research(state: State, runtime: Runtime[Context]) -> dict:
                     for task in admitted:
                         hooks.on_supplement(task, round_number)
                 return {
-                    "tasks": [*state["tasks"], *(task.model_dump(mode="json") for task in admitted)],
+                    "tasks": [*state["tasks"], *(task.model_dump(mode="json", exclude_none=True) for task in admitted)],
                     "research_round": round_number,
                     "followup_accepted": [task.id for task in admitted], "followup_stop": None,
                 }

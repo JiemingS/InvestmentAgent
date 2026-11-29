@@ -4,7 +4,7 @@ import { quoteTime } from './format'
 import { request } from './api'
 import type { PortfolioHistory } from './api'
 import QuickPrompts from './QuickPrompts'
-import { publishWorkflow, RequestStatus, requestProgress } from './AgentStatus'
+import { publishSubmission, publishWorkflow, RequestStatus, requestProgress } from './AgentStatus'
 import type { WorkflowStatus } from './AgentStatus'
 
 const PortfolioValueChart = lazy(() => import('./PortfolioValueChart'))
@@ -340,6 +340,7 @@ export default function AgentPanel() {
     const controller = new AbortController()
     active.current = controller
     setSending(true)
+    publishSubmission(true)
     let conversation = thread?.id
     let optimistic: Turn | undefined
     let failure: string | null = null
@@ -378,10 +379,13 @@ export default function AgentPanel() {
         if (event.type === 'activity') update(turn => ({
           ...turn, activity: [...turn.activity.filter(item => item.id !== event.activity.id), event.activity].sort((a, b) => a.id - b.id),
         }))
-        if (event.type === 'result') update(turn => ({
-          ...turn, result: event.result, workflow: event.result.workflow ?? turn.workflow,
-          status: event.result.status === 'unavailable' ? 'failed' : 'complete',
-        }))
+        if (event.type === 'result') {
+          if (event.result.workflow) publishWorkflow(event.result.workflow)
+          update(turn => ({
+            ...turn, result: event.result, workflow: event.result.workflow ?? turn.workflow,
+            status: event.result.status === 'unavailable' ? 'failed' : 'complete',
+          }))
+        }
         if (event.type === 'error') {
           failure = event.message
           update(turn => ({ ...turn, error: event.message, status: 'failed' }))
@@ -416,6 +420,7 @@ export default function AgentPanel() {
           }
         }
       }
+      publishSubmission(false)
       active.current = null
       setPending(null)
       setSending(false)

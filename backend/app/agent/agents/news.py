@@ -26,7 +26,7 @@ async def news_report(ctx: ResearchContext, topic: str, *, broad_market: bool = 
             fetched_at=finding.checked_at, fetched_url=finding.fetched_url, stale=finding.stale,
             excerpt=supporting[:1200] or None, search_excerpt=article.evidence or None,
         ))
-        if finding.warning:
+        if finding.warning and not (supporting and finding.warning.startswith("Local summary unavailable.")):
             warnings.append(finding.warning)
     if not sources:
         warnings.append("No matching news evidence in the selected window.")

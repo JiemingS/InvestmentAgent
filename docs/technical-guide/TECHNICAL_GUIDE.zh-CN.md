@@ -52,7 +52,7 @@
 $env:INVESTMENT_OLLAMA_URL = 'http://127.0.0.1:11434'
 ```
 
-后端默认连接上述地址，只接受 `127.0.0.1` 或 `[::1]` 的 HTTP origin。模型名在 [Ollama 适配器](../../backend/app/agent/ollama.py) 中定义。规划通过 `/api/chat` 传入原生工具定义，后续汇总通过 JSON Schema 约束输出。Ollama 不可用时仍可使用组合、行情和研究页面。运行自定义端口的 Ollama 时，先启动该服务，再在同一个终端设置环境变量和运行项目。
+后端默认连接上述地址，只接受 `127.0.0.1` 或 `[::1]` 的 HTTP origin。模型名在 [Ollama 适配器](../../backend/app/agent/ollama.py) 中定义。规划通过 Ollama 的 `/api/chat` 传入 Agent 注册表中的能力说明，并使用 JSON Schema 约束任务计划。综合阶段也使用 JSON Schema 约束输出。Ollama 不可用时仍可使用组合、行情和研究页面。运行自定义端口的 Ollama 时，先启动该服务，再在同一个终端设置环境变量和运行项目。
 
 ## 5. LLM 如何联网
 

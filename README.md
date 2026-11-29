@@ -2,7 +2,7 @@
 
 The app combines a local USD portfolio, cached Yahoo Finance daily prices, an official US economic calendar, financial news research, and a local Gemma agent in a React and FastAPI interface.
 
-See the technical guide for architecture, data flow, integration setup, and troubleshooting. [English](docs/technical-guide/TECHNICAL_GUIDE.en.md) · [简体中文](docs/technical-guide/TECHNICAL_GUIDE.zh-CN.md)
+See the [项目总结](docs/PROJECT_SUMMARY.zh-CN.md) for implemented features, architectural decisions, and current scope. See the technical guide for architecture, data flow, integration setup, and troubleshooting. [English](docs/technical-guide/TECHNICAL_GUIDE.en.md) · [简体中文](docs/technical-guide/TECHNICAL_GUIDE.zh-CN.md)
 
 ## Start on Windows
 
@@ -56,7 +56,7 @@ To back up the database, stop the backend and copy the SQLite file to a private 
 
 Start Ollama with `ollama serve` if its desktop app or server is not running. The app connects to the installed `gemma4:31b` model at `http://127.0.0.1:11434`. For a different local port, set `INVESTMENT_OLLAMA_URL` to its literal loopback HTTP origin. Then start the development app and open **Local Agent**. The example button fills a VOO and QQQM question.
 
-- Supervisor plans research for holdings, transactions, valuation, market data, calendars, and public search and retrieval. The research agents call the shared services within their assigned permissions. Synthesis reviews the results before Final Output formats the answer and attaches sources and charts.
+- The local LLM Supervisor receives each new chat request and its relevant context. It chooses capabilities, parameters, and task dependencies. LangGraph validates and checkpoints the plan, runs independent tasks in parallel, and limits supplemental research. The Supervisor receives the available agent definitions from the [Agent Registry](backend/app/agent/registry.py) on each planning call and delegates by capability. It selects General when public research, a local clock, or a stable conceptual answer is useful. Synthesis assesses the evidence and proposes follow-up research. The Supervisor selects follow-ups and LangGraph enforces the workflow budget before re-executing tasks.
 - General questions can receive a direct response without tools or citations. Current data and local records require evidence, and mixed questions combine sourced facts with model interpretation. For current date, time and weekday questions, the local clock defaults to America/Chicago and accepts an explicit IANA time zone.
 - The Agent can search public topics across domains through Exa, then fetch by source ID from the same turn. News Search runs separately from chat and uses Exa's news category.
 - Agent search uses the current question's approved public wording or a validated rewrite generated from that public wording alone. Account fields, transaction amounts, prior turns, and ledger-derived ticker lists stay out of search. Valuation can request public ticker and date ranges from Yahoo.

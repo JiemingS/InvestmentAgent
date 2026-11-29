@@ -2,21 +2,46 @@ import asyncio
 import json
 
 from app.agent.inference_queue import InferenceQueue, background_inference
-from app.agent.normalization import normalize
+from app.agent.models import ContextTurn
+from app.agent.planner import prepare_plan
+from app.agent.registry import AGENT_REGISTRY
 from app.research.article_summary import grounded_news_text
 
 
-def test_context_overrides_only_window_and_compares_distinct_entities():
+def test_context_and_parameter_overrides_are_passed_to_the_model():
     class Model:
         async def chat(self, messages, *, schema):
+            payload = json.loads(messages[1]["content"])
+            assert payload["history"] == ["Show VOO", "What about QQQM?"]
+            assert payload["previous_tasks"] == previous
+            agents = {agent["name"]: agent for agent in payload["agents"]}
+            assert agents.keys() == AGENT_REGISTRY.keys()
+            assert agents["portfolio"]["limitations"]
+            assert any(capability["name"] == "prices" for capability in agents["portfolio"]["capabilities"])
+            assert "system_prompt" not in agents["general"]
+            assert schema["$defs"]["PlannedTask"]["properties"]["capability"]["enum"] == [
+                capability.name for agent in AGENT_REGISTRY.values() for capability in agent.capabilities
+                if capability.delegation == "task"
+            ]
             assert "private quantity" not in messages[1]["content"]
-            return {"content": json.dumps({"tasks": [{"action": "prices", "symbols": ["VOO", "QQQM"]}]})}
+            if payload["question"] == "Use the last 90 days.":
+                symbols, days = ["QQQM"], 90
+            else:
+                symbols, days = ["QQQM", "VOO"], 30
+            return {"content": json.dumps({"general_topic": None, "clarification": None, "tasks": [
+                {"id": "prices", "capability": "prices", "symbols": symbols,
+                 "days": days, "unit": "calendar_days"},
+            ]})}
 
-    previous = [{"action": "prices", "symbols": ["VOO"], "days": 30, "unit": "calendar_days"},
-                {"action": "prices", "symbols": ["QQQM"], "days": 30, "unit": "calendar_days"}]
-    override = asyncio.run(normalize("Use the last 90 days.", previous, Model()))
+    previous = [{"capability": "prices", "symbols": ["VOO"], "days": 30, "unit": "calendar_days"},
+                {"capability": "prices", "symbols": ["QQQM"], "days": 30, "unit": "calendar_days"}]
+    history = [ContextTurn(question="Show VOO", answer="private quantity"),
+               ContextTurn(question="What about QQQM?")]
+    override, jobs = asyncio.run(prepare_plan("Use the last 90 days.", history, previous, Model()))
     assert [(task.symbols, task.days) for task in override.tasks] == [(["QQQM"], 90)]
-    compared = asyncio.run(normalize("Compare both.", previous, Model()))
+    assert jobs[0].parameters["days"] == 90
+    assert [job.agent for job in jobs] == ["portfolio"]
+    compared, _ = asyncio.run(prepare_plan("Compare both.", history, previous, Model()))
     assert compared.tasks[0].symbols == ["QQQM", "VOO"]
 
 
@@ -49,7 +74,7 @@ def test_news_hybrid_preserves_qualification_and_falls_back():
     assert grounded_news_text("The rate will be cut because of the new data.", quote) == quote
 
 
-def test_unsupported_intent_has_explicit_error(tmp_path, monkeypatch):
+def test_unusable_plan_has_explicit_error(tmp_path, monkeypatch):
     import pytest
     from fastapi.testclient import TestClient
     from app.main import create_app
@@ -64,5 +89,5 @@ def test_unsupported_intent_has_explicit_error(tmp_path, monkeypatch):
     monkeypatch.setattr(app.state.agent_model, "chat", unclassified)
     with TestClient(app) as client:
         response = client.post("/api/agent/chat", json={"question": "Do something unsupported."})
-        assert response.status_code == 422
-        assert "No supported LangGraph workflow" in response.json()["detail"]
+        assert response.status_code == 503
+        assert "usable research plan" in response.json()["detail"]

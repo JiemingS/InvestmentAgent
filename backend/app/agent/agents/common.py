@@ -20,6 +20,8 @@ class Job:
     public_query: str | None = None
     parameters: dict | None = None
     dependency: str | None = None
+    task_id: str | None = None
+    dependencies: tuple[str, ...] = ()
 
 
 @dataclass

@@ -61,7 +61,9 @@ def test_crud_reorder_restart_and_version_one_conversation_migration(tmp_path):
 def test_prompt_body_is_a_normal_conversation_turn_with_tool_history(tmp_path, monkeypatch):
     app = create_app(tmp_path / "portfolio.sqlite3")
 
-    async def synthesize(*args, **kwargs):
+    async def synthesize(*args, schema, **kwargs):
+        if "general_topic" in schema["properties"]:
+            return {"content": '{"tasks":[{"id":"trades","capability":"transactions"}],"general_topic":null,"clarification":null}'}
         return {"content": '{"claims":[],"further_research":[]}'}
 
     monkeypatch.setattr(app.state.agent_model, "chat", synthesize)

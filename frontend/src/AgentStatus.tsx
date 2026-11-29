@@ -140,6 +140,11 @@ export function RequestStatus({ workflow }: { workflow: WorkflowStatus }) {
 
 const statusEvent = 'investment-agent:workflow'
 const activeStates = ['running', 'retrying', 'waiting', 'queued', 'planning']
+type DashboardEvent = WorkflowStatus | { pending: boolean }
+
+export function publishSubmission(pending: boolean) {
+  window.dispatchEvent(new CustomEvent<DashboardEvent>(statusEvent, { detail: { pending } }))
+}
 
 export function publishWorkflow(workflow: WorkflowStatus) {
   window.dispatchEvent(new CustomEvent(statusEvent, { detail: workflow }))
@@ -155,13 +160,18 @@ export function AgentDashboard() {
   const [open, setOpen] = useState(false)
   const [status, setStatus] = useState<SystemStatus | null>(null)
   const frameSequence = useRef(0)
-  const [live, setLive] = useState<WorkflowStatus | null>(null)
+  const [submission, setSubmission] = useState<{ pending: boolean; live: WorkflowStatus | null }>({
+    pending: false, live: null,
+  })
   const [unavailable, setUnavailable] = useState(false)
 
   useEffect(() => {
     function receive(event: Event) {
       frameSequence.current++
-      setLive((event as CustomEvent<WorkflowStatus>).detail)
+      const detail = (event as CustomEvent<DashboardEvent>).detail
+      setSubmission(current => 'pending' in detail
+        ? { pending: detail.pending, live: !detail.pending && current.live?.stage === 'finished' ? current.live : null }
+        : { ...current, live: detail })
     }
     window.addEventListener(statusEvent, receive)
     return () => window.removeEventListener(statusEvent, receive)
@@ -177,15 +187,20 @@ export function AgentDashboard() {
         if (result.version !== 1) throw new Error('Unknown status version')
         if (!controller.signal.aborted) {
           setStatus(result)
-          // Stream frames bridge polls. Each successful snapshot reconciles
-          // requests that finished or disconnected in another tab.
-          if (beforeFetch === frameSequence.current) setLive(null)
+          // A poll can lag behind a streamed frame, including the terminal frame.
+          if (beforeFetch === frameSequence.current) {
+            setSubmission(current => {
+              const live = current.live
+              const acknowledged = live?.stage === 'finished' && result.recent?.some(run =>
+                run.run_id === live.run_id && run.status === live.status && run.elapsed_ms === live.elapsed_ms)
+              return !current.pending && acknowledged ? { ...current, live: null } : current
+            })
+          }
           setUnavailable(false)
         }
       } catch {
         if (!controller.signal.aborted) {
           setUnavailable(true)
-          setLive(null)
         }
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(refresh, open ? 750 : 1500)
@@ -198,19 +213,22 @@ export function AgentDashboard() {
     }
   }, [open])
 
+  const { live, pending } = submission
+  const starting = pending && !live
   const requests = (status?.requests ?? []).filter(run => live?.run_id !== run.run_id)
   if (live && live.stage !== 'finished') requests.push(live)
-  const recent = [...(live?.stage === 'finished' ? [live] : []),
-    ...(status?.recent ?? []).filter(run => live?.run_id !== run.run_id)]
+  const latest = live?.stage === 'finished' ? live
+    : pending || requests.length ? undefined : status?.recent?.at(-1)
+  const connected = !unavailable || pending || !!live
   const jobs = status?.background ?? []
-  const activeCount = requests.length + jobs.filter(job => job.status === 'running').length
+  const activeCount = Number(starting) + requests.length + jobs.filter(job => job.status === 'running').length
   const approvalCount = status?.pending_approvals ?? 0
   const runtime = status?.runtime
-  return <aside className="agent-dashboard" data-expanded={open} aria-label="Agent system status">
+  return <aside className="agent-dashboard" aria-label="Agent system status">
     <button type="button" className="agent-dashboard-toggle" aria-expanded={open}
       aria-controls="agent-dashboard-status" onClick={() => setOpen(value => !value)}>
       <span>Agent status</span>
-      <small>{unavailable ? 'Disconnected' : activeCount ? `${activeCount} active` :
+      <small>{!connected ? 'Disconnected' : activeCount ? `${activeCount} active` :
         approvalCount ? `${approvalCount} awaiting approval` : status ? 'Idle' : 'Connecting'}</small>
       <span aria-hidden="true">{open ? '−' : '+'}</span>
     </button>
@@ -220,24 +238,25 @@ export function AgentDashboard() {
         {Object.entries(agents).map(([id, name]) => {
           const chat = requests.flatMap(run => id === 'supervisor'
             ? [run.stage === 'planning' ? 'planning' : run.stage === 'supplemental_research' ? 'supplemental research' : run.status]
-            : run.agents.filter(agent => agent.agent === id && activeStates.includes(agent.status)).map(agent => agent.status))
+            : run.agents.filter(agent => agent.agent === id).map(agent => agent.status))
+          if (starting && id === 'supervisor') chat.push('planning')
           const background = jobs.find(item => item.id === id)
           const job = background && !['idle', 'waiting', 'skipped'].includes(background.status) ? background : null
-          const latest = recent.find(run => id === 'supervisor' || run.agents.some(agent => agent.agent === id))
           const task = latest?.agents.find(agent => agent.agent === id)
-          const last = latest && stateLabel(id === 'supervisor' ? latest.status : task?.status ?? latest.status, latest.error_code)
+          const last = latest && (id === 'supervisor' ? stateLabel(latest.status, latest.error_code)
+            : task && stateLabel(task.status, task.error_code))
           const waiting = id === 'supervisor' && approvalCount > 0
           const current = [
             ...[...new Set(chat)].map(state => `Chat · ${humanize(state)}`),
             ...(job ? [`Background · ${humanize(job.status)}`] : []),
             ...(waiting ? [`Chat · Waiting (${approvalCount})`] : []),
           ]
-          const highlighted = chat.some(state => state !== 'queued') || waiting
+          const highlighted = chat.some(state => state !== 'queued' && activeStates.includes(state)) || waiting
             || job?.status === 'running' || job?.status === 'retrying'
-          return <li key={id} data-agent={id} data-active={!unavailable && highlighted}>
+          return <li key={id} data-agent={id} data-active={connected && highlighted}>
             <span>{name}</span>
-            <span>{unavailable ? 'Unknown' : current.join(' / ') || 'Idle'}</span>
-            {!unavailable && last && <small data-failed={last === 'Failed'}>Last chat · {last}</small>}
+            <span>{!connected ? 'Unknown' : current.join(' / ') || 'Idle'}</span>
+            {connected && last && <small data-failed={last === 'Failed'}>Last chat · {last}</small>}
             {!unavailable && background?.last_outcome && !job &&
               <small>Background · {humanize(background.last_outcome)}</small>}
           </li>

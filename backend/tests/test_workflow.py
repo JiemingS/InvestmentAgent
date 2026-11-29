@@ -196,13 +196,14 @@ def test_resume_keeps_persisted_parallel_writes(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(("seconds", "searches", "rounds", "expected", "limit"), [
-    (150, 3, 2, ["verify-1", "verify-2"], "round_limit"),
-    (150, 1, 2, ["verify-1"], "search_budget"),
-    (1, 3, 2, [], "deadline"),
-    (150, 3, 0, [], "round_limit"),
+@pytest.mark.parametrize(("seconds", "searches", "rounds", "accept", "expected", "limit"), [
+    (150, 3, 2, True, ["verify-1", "verify-2"], "round_limit"),
+    (150, 1, 2, True, ["verify-1"], "search_budget"),
+    (1, 3, 2, True, [], "deadline"),
+    (150, 3, 0, True, [], "round_limit"),
+    (150, 3, 2, False, [], None),
 ])
-def test_supervisor_owns_supplemental_budgets(tmp_path, seconds, searches, rounds, expected, limit):
+def test_supervisor_owns_supplemental_budgets(tmp_path, seconds, searches, rounds, accept, expected, limit):
     async def scenario():
         calls, finishes = [], []
 
@@ -212,13 +213,18 @@ def test_supervisor_owns_supplemental_budgets(tmp_path, seconds, searches, round
         async def suggest(state):
             return ["unknown", "verify-1", "verify-1", "verify-2", "verify-3"]
 
+        async def select(_state, candidates):
+            assert all(task.id.startswith("verify-") for task in candidates)
+            return [task.id for task in candidates] if accept else ["unknown"]
+
         approved = {name: Task(id=name, handler="verify", search_calls=1)
                     for name in ("verify-1", "verify-2", "verify-3")}
         async with open_workflow(tmp_path / "workflow.sqlite3") as graph:
             result = await graph.ainvoke(
                 initial_state([], seconds=seconds, searches=searches, max_research_rounds=rounds, parallelism=1),
                 config("supplemental"), context={"handlers": {"verify": ready},
-                                                "research": ResearchHooks(suggest, approved, finishes.append)},
+                                                "research": ResearchHooks(suggest, approved, finishes.append,
+                                                                          select_followups=select)},
                 durability="sync",
             )
         assert calls == expected

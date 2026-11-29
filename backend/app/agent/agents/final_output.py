@@ -26,6 +26,14 @@ EVIDENCE_LABELS_ZH = {
 }
 
 
+WARNINGS_ZH = {
+    "News search unavailable. Checked matching entries in the local library.": "新闻搜索暂时不可用，已核查本地新闻库。",
+    "No matching news evidence in the selected window.": "所选时间范围内没有找到符合条件的新闻证据。",
+    "A full page was unavailable. Search evidence was retained.": "有来源的正文无法获取，已保留搜索摘要。",
+    "Local synthesis was unavailable. The verified evidence is still shown.": "本地模型未能完成综合分析，以下保留已核实的资料。",
+}
+
+
 def format_result(ctx: ResearchContext, *, claims: list[Claim], warnings: list[str],
                   activity: list[ToolActivity], started: datetime, model: str,
                   snapshot: list[dict], portfolio_groups: dict[str, list[str]], direct_answer: str | None = None) -> ChatResult:
@@ -70,6 +78,8 @@ def format_result(ctx: ResearchContext, *, claims: list[Claim], warnings: list[s
     if any(source.stale for source in ctx.evidence.values()):
         warnings = [*warnings, ("部分来源已过期，请以所标注的时间为准。" if chinese
                               else "Some evidence is stale. Check the cited source timestamps.")]
+    if chinese:
+        warnings = [WARNINGS_ZH.get(warning, warning) for warning in warnings]
     return ChatResult(
         model=model, started_at=started, completed_at=ctx.now(),
         status=("partial" if warnings else "complete") if sections or direct_answer else "unavailable",

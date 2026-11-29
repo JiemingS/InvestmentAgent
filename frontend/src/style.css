@@ -472,23 +472,3 @@ tbody tr:last-child > * { border-bottom: 0; }
 .agent-dashboard [data-agent="general"] { --agent-accent: #ffb57c; }
 .agent-dashboard [data-agent="synthesis"] { --agent-accent: #aebaff; }
 .agent-dashboard [data-agent="final_output"] { --agent-accent: #ffe5b0; }
-@media (min-width: 1050px) {
-  #root:has(.agent-dashboard[data-expanded="true"]) { padding-right: 300px; }
-}
-@media (max-width: 1049px) {
-  #root {
-    height: 100dvh; min-height: 0; overflow: auto;
-    border-bottom: 56px solid transparent;
-  }
-  #root:has(.agent-dashboard[data-expanded="true"]) { border-bottom-width: min(46dvh, 390px); }
-  .primary-nav { height: 100%; max-height: calc(100dvh - 56px); }
-  #root:has(.agent-dashboard[data-expanded="true"]) .primary-nav { max-height: calc(100dvh - min(46dvh, 390px)); }
-  .agent-dashboard-content { max-height: calc(min(46dvh, 390px) - 65px); }
-}
-@media (min-width: 1050px) {
-  #root:not(:has(.agent-dashboard[data-expanded="true"])) {
-    height: 100dvh; min-height: 0; overflow: auto;
-    border-bottom: 56px solid transparent;
-  }
-  #root:not(:has(.agent-dashboard[data-expanded="true"])) .primary-nav { height: calc(100dvh - 56px); }
-}

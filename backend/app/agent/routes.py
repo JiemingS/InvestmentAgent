@@ -64,6 +64,35 @@ CLARIFICATIONS = {
 }
 
 
+async def _plan(question, history, prior, model):
+    from .ollama import OllamaError
+    from .planner import prepare_plan
+    from .public_search import SECRET
+
+    if SECRET.search(question):
+        raise HTTPException(422, "Remove credentials from the request and try again.")
+    try:
+        plan, jobs = await prepare_plan(question, history, prior, model)
+    except (OllamaError, TimeoutError, ValueError) as error:
+        raise HTTPException(503, "The local model could not produce a usable research plan.") from error
+    return [{**plan.model_dump(exclude_none=False), "registry_version": 1}], jobs, plan.clarification
+
+
+def _restore_jobs(turn, model):
+    from .normalization import Selection, jobs_for
+    from .planner import Plan, compile_plan
+    from .research_agents import plan_research
+
+    # Previously saved task IDs must match their checkpoint exactly.
+    if turn.normalized:
+        if "tasks" in turn.normalized[0]:
+            saved = dict(turn.normalized[0])
+            legacy = saved.pop("registry_version", None) is None
+            return compile_plan(turn.question, Plan.model_validate(saved), model, legacy=legacy)
+        return jobs_for(turn.question, [Selection.model_validate(item) for item in turn.normalized], model)
+    return plan_research(turn.question, turn.routing)
+
+
 def _clarify(state, question, code, run_id, emit):
     import re
 
@@ -96,30 +125,17 @@ def _end_trace(state, run_id):
 
 async def _run(request: Request, body: ChatInput, progress=None, *, history=None, attempt=None,
                workflow_progress=None, jobs=None, persistent=False, approval_required=False, decision=None):
-    from .research_agents import ResearchContext, plan_research, recognize_intent, run_research_turn
+    from .research_agents import ResearchContext, run_research_turn
 
     state = request.app.state
     run_id = attempt or str(uuid4())
     trace = _trace(state, run_id, workflow_progress)
-    planning_errors = []
     try:
         if jobs is None:
-            from .normalization import has_explicit_parameters, jobs_for, normalize
-
-            jobs = plan_research(body.question)
-            typed = has_explicit_parameters(body.question)
-            if not jobs and not typed and not body.previous_questions:
-                jobs = plan_research(body.question, await recognize_intent(body.question, state.agent_model, on_error=planning_errors.append))
-            if not jobs:
-                prior = [job.parameters for question in body.previous_questions
-                         for job in plan_research(question) if job.parameters]
-                resolution = await normalize(body.question, prior, state.agent_model,
-                                             on_error=planning_errors.append)
-                if resolution.clarify:
-                    return _clarify(state, body.question, resolution.clarify, run_id, workflow_progress)
-                jobs = jobs_for(body.question, resolution.tasks, state.agent_model)
-            if not jobs and (typed or body.previous_questions):
-                jobs = plan_research(body.question, await recognize_intent(body.question, state.agent_model, on_error=planning_errors.append))
+            _, jobs, clarification = await _plan(body.question,
+                [ContextTurn(question=question) for question in body.previous_questions], [], state.agent_model)
+            if clarification:
+                return _clarify(state, body.question, clarification, run_id, workflow_progress)
         if not jobs:
             trace.finish("failed", "unsupported_route")
             raise HTTPException(422, "No supported LangGraph workflow matched this request.")
@@ -141,7 +157,9 @@ async def _run(request: Request, body: ChatInput, progress=None, *, history=None
     except ApprovalPending:
         trace.finish("interrupted", "approval_required")
         raise
-    except HTTPException:
+    except HTTPException as error:
+        if trace.stage != "finished":
+            trace.finish("failed", "planning_unavailable" if error.status_code == 503 else "request_failure")
         raise
     except Exception:
         trace.finish("failed", "request_failure")
@@ -248,101 +266,8 @@ async def delete_conversation(request: Request, conversation_id: UUID) -> Respon
 @router.post("/conversations/{conversation_id}/messages", response_model=ChatResult)
 async def send_message(request: Request, conversation_id: UUID, body: SendMessage, stream: bool = False,
                        events: str | None = None):
-    store = _store(request)
-    key = str(conversation_id)
-    state = request.app.state
-    jobs, routing, normalized, clarification, expected_latest = [], None, None, None, None
-    planning_errors = []
-    from .normalization import Selection, has_explicit_parameters, jobs_for, normalize
-    from .research_agents import plan_research, recognize_intent
-
-    saved = _invoke(store.find_turn, key, str(body.id))
-    if saved and saved.retired:
-        raise HTTPException(409, RETIRED_TURN)
-    if saved and saved.question != body.question:
-        raise HTTPException(409, "This message ID already belongs to another question.")
-    planning_id = str(uuid4())
-    planning = _trace(state, planning_id, None) if saved is None else None
-    try:
-        if saved and saved.workflow_enabled and saved.status != "complete":
-            jobs = (jobs_for(body.question, [Selection.model_validate(item) for item in saved.normalized], state.agent_model)
-                    if saved.normalized else plan_research(body.question, saved.routing))
-        elif saved is None:
-            jobs = plan_research(body.question)
-            if not jobs:
-                expected_latest, completed = _invoke(store.planning_history, key)
-                prior = []
-                for old in completed:
-                    prior.extend(old.normalized or [j.parameters for j in plan_research(old.question) if j.parameters])
-                if not prior and not has_explicit_parameters(body.question):
-                    routing = await recognize_intent(body.question, state.agent_model, on_error=planning_errors.append)
-                    jobs = plan_research(body.question, routing)
-                if not jobs:
-                    resolution = await normalize(body.question, prior, state.agent_model, on_error=planning_errors.append)
-                    clarification = resolution.clarify
-                    jobs = jobs_for(body.question, resolution.tasks, state.agent_model)
-                    normalized = [item.model_dump(exclude_none=True) for item in resolution.tasks] or None
-                if not jobs and not clarification and (prior or has_explicit_parameters(body.question)):
-                    routing = await recognize_intent(body.question, state.agent_model, on_error=planning_errors.append)
-                    jobs = plan_research(body.question, routing)
-    finally:
-        if planning:
-            _end_trace(state, planning_id)
-    turn, attempt, previous = _invoke(store.begin, key, body, bool(jobs), routing, normalized, expected_latest)
-    if attempt is not None and turn.workflow_enabled:
-        jobs = (jobs_for(turn.question, [Selection.model_validate(item) for item in turn.normalized], state.agent_model)
-                if turn.normalized else plan_research(turn.question, turn.routing))
-    history = _context(previous)
-    chat_input = ChatInput(question=turn.question, previous_questions=[item.question for item in history])
-
     async def run(progress=None, workflow_progress=None):
-        if attempt is None:
-            if turn.pending_approval:
-                raise HTTPException(409, "Workflow is waiting for approval.")
-            assert turn.result is not None
-            return turn.result
-        activity = []
-
-        def capture(event):
-            activity.append(event)
-            store.activity(attempt, activity)
-            if progress:
-                progress(event)
-
-        try:
-            if clarification:
-                result = _clarify(state, turn.question, clarification, workflow_key(key, turn.id), workflow_progress)
-            else:
-                from .workflow import WorkflowConflict, flush_checkpoint_deletions
-
-                try:
-                    result = await _run(request, chat_input, capture, history=history,
-                                        attempt=workflow_key(key, turn.id), workflow_progress=workflow_progress,
-                                        jobs=jobs, persistent=True, approval_required=turn.approval_required,
-                                        decision=body.approval)
-                except ApprovalPending as error:
-                    message = "Workflow is waiting for approval."
-                    store.finish(key, attempt, "interrupted", error=message, pending_approval=error.task_id)
-                    raise HTTPException(409, message) from error
-                except WorkflowConflict as error:
-                    store.finish(key, attempt, "interrupted", error=str(error), pending_approval=turn.pending_approval)
-                    raise HTTPException(409, str(error)) from error
-        except HTTPException as error:
-            if error.status_code == 422:
-                store.finish(key, attempt, "failed", error=str(error.detail))
-            raise
-        except asyncio.CancelledError:
-            store.finish(key, attempt, "interrupted", error="Generation was interrupted.")
-            raise
-        except Exception as error:
-            message = "The local analysis could not be completed."
-            store.finish(key, attempt, "failed", error=message)
-            raise
-        store.finish(key, attempt, "failed" if result.status == "unavailable" else "complete",
-                     result=result)
-        if turn.workflow_enabled and result.status != "unavailable":
-            await flush_checkpoint_deletions(request.app.state.agent_workflow, store, workflow_key(key, turn.id))
-        return result
+        return await _send_message(request, conversation_id, body, progress, workflow_progress)
 
     if stream:
         return _stream(run, workflow_events=events == "v1")
@@ -352,3 +277,87 @@ async def send_message(request: Request, conversation_id: UUID, body: SendMessag
         raise
     except Exception as error:
         raise HTTPException(500, "The local analysis could not be completed.") from error
+
+
+async def _send_message(request, conversation_id, body, progress, workflow_progress):
+    store = _store(request)
+    key = str(conversation_id)
+    state = request.app.state
+    jobs, normalized, clarification, expected_latest = [], None, None, None
+    saved = _invoke(store.find_turn, key, str(body.id))
+    if saved and saved.retired:
+        raise HTTPException(409, RETIRED_TURN)
+    if saved and saved.question != body.question:
+        raise HTTPException(409, "This message ID already belongs to another question.")
+    if saved is None or not saved.workflow_enabled and saved.status != "complete":
+        planning_id = workflow_key(key, str(body.id))
+        planning = _trace(state, planning_id, workflow_progress)
+        try:
+            expected_latest, completed = _invoke(store.planning_history, key)
+            prior = []
+            for old in completed:
+                for item in old.normalized or []:
+                    prior.extend(item["tasks"] if "tasks" in item else [item])
+            normalized, jobs, clarification = await _plan(body.question, _context(completed), prior, state.agent_model)
+        except asyncio.CancelledError:
+            planning.finish("interrupted", "request_cancelled")
+            raise
+        except HTTPException:
+            planning.finish("failed", "planning_unavailable")
+            raise
+        finally:
+            _end_trace(state, planning_id)
+    turn, attempt, previous = _invoke(store.begin, key, body, bool(jobs) or bool(saved and saved.workflow_enabled),
+                                      None, normalized, expected_latest)
+    if attempt is not None and turn.workflow_enabled:
+        jobs = _restore_jobs(turn, state.agent_model)
+    history = _context(previous)
+    chat_input = ChatInput(question=turn.question, previous_questions=[item.question for item in history])
+
+    if attempt is None:
+        if turn.pending_approval:
+            raise HTTPException(409, "Workflow is waiting for approval.")
+        assert turn.result is not None
+        return turn.result
+    activity = []
+
+    def capture(event):
+        activity.append(event)
+        store.activity(attempt, activity)
+        if progress:
+            progress(event)
+
+    try:
+        if clarification:
+            result = _clarify(state, turn.question, clarification, workflow_key(key, turn.id), workflow_progress)
+        else:
+            from .workflow import WorkflowConflict, flush_checkpoint_deletions
+
+            try:
+                result = await _run(request, chat_input, capture, history=history,
+                                    attempt=workflow_key(key, turn.id), workflow_progress=workflow_progress,
+                                    jobs=jobs, persistent=True, approval_required=turn.approval_required,
+                                    decision=body.approval)
+            except ApprovalPending as error:
+                message = "Workflow is waiting for approval."
+                store.finish(key, attempt, "interrupted", error=message, pending_approval=error.task_id)
+                raise HTTPException(409, message) from error
+            except WorkflowConflict as error:
+                store.finish(key, attempt, "interrupted", error=str(error), pending_approval=turn.pending_approval)
+                raise HTTPException(409, str(error)) from error
+    except HTTPException as error:
+        if error.status_code == 422:
+            store.finish(key, attempt, "failed", error=str(error.detail))
+        raise
+    except asyncio.CancelledError:
+        store.finish(key, attempt, "interrupted", error="Generation was interrupted.")
+        raise
+    except Exception as error:
+        message = "The local analysis could not be completed."
+        store.finish(key, attempt, "failed", error=message)
+        raise
+    store.finish(key, attempt, "failed" if result.status == "unavailable" else "complete",
+                 result=result)
+    if turn.workflow_enabled and result.status != "unavailable":
+        await flush_checkpoint_deletions(request.app.state.agent_workflow, store, workflow_key(key, turn.id))
+    return result

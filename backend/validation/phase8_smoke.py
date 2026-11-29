@@ -108,7 +108,8 @@ async def smoke(root):
         approval = {"id": str(uuid4()), "question": QUESTION, "approval_required": True}
         response = await client.post(protected + "/messages", json=approval)
         assert response.status_code == 409
-        assert (await client.get(protected)).json()["turns"][0]["pending_approval"] == "portfolio-1"
+        pending = (await client.get(protected)).json()["turns"][0]
+        assert pending["pending_approval"] and not pending["activity"]
         background = (await client.get("/api/agent/status")).json()["background"]
         assert {job["id"] for job in background} == {"portfolio", "economic"}
         assert all(job["started_at"] for job in background)
@@ -124,9 +125,6 @@ async def smoke(root):
         response.raise_for_status()
         resumed = response.json()
         check_mixed(resumed)
-        assert "get_economic_events" not in {
-            activity["tool"] for activity in resumed["activity"] if activity["status"] == "running"
-        }
         replay = await client.post(protected + "/messages", json=approval)
         replay.raise_for_status()
         assert replay.json() == resumed

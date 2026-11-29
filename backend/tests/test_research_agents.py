@@ -19,6 +19,66 @@ from test_portfolio import record
 pytest.importorskip("langgraph.checkpoint.sqlite.aio")
 
 
+def plan_reply(*capabilities, topic=None, additional=()):
+    tasks = [{"id": f"task-{index}", "capability": capability, **fields}
+             for index, (capability, fields) in enumerate(capabilities, 1)]
+    return {"content": json.dumps({"tasks": tasks, "general_topic": topic,
+                                    "additional_general_topics": additional, "clarification": None})}
+
+
+def fixture_plan(question):
+    holdings = ("holdings", {})
+    match question:
+        case "Show my holdings" | "Synthesize: Show my holdings" | "Which investments do I currently own?":
+            return plan_reply(holdings)
+        case "List my recent trades":
+            return plan_reply(("transactions", {}))
+        case "My portfolio valuation":
+            return plan_reply(("valuation", {}))
+        case "Show VOO prices for 3 trading days":
+            return plan_reply(("prices", {"symbols": ["VOO"], "days": 3, "unit": "completed_sessions"}))
+        case "Show my portfolio history":
+            return plan_reply(("portfolio_history", {}))
+        case "When is the next CPI release?":
+            return plan_reply(("economic_release", {"event": "cpi", "timing": "next"}))
+        case "Latest GDP":
+            return plan_reply(("economic_release", {"event": "gdp", "timing": "latest"}))
+        case "Find news about Mars exploration":
+            return plan_reply(("news", {"public_topic": "Mars exploration"}))
+        case "Polymarket history for Will Artemis launch in 2027?":
+            return plan_reply(("prediction_market", {"public_topic": "Will Artemis launch in 2027", "include_history": True}))
+        case "Polymarket odds for Will Artemis launch in 2028?":
+            return plan_reply(("prediction_market", {"public_topic": "Will Artemis launch in 2028"}))
+        case "Show my holdings; Search the web for Mars rover camera" | "Synthesize: Show my holdings; Search the web for Mars rover camera":
+            return plan_reply(holdings, topic="Mars rover camera")
+        case "Search the web for Mars rover camera":
+            return plan_reply(topic="Mars rover camera")
+        case "Search the web for Mars rover cameras":
+            return plan_reply(topic="Mars rover cameras")
+        case "Search the web for C++ conference sessions on 2026-11-28":
+            return plan_reply(topic="C++ conference sessions on 2026-11-28")
+        case "Search the web for Mars rover; Search the web for Europa mission":
+            return plan_reply(topic="Mars rover", additional=["Europa mission"])
+        case _ if "历史市值曲线" in question:
+            return plan_reply(("portfolio_performance", {}), ("portfolio_history", {}))
+        case _:
+            raise AssertionError(question)
+
+
+def with_planner(model):
+    async def chat(messages, *, schema=None):
+        if schema and "general_topic" in schema["properties"]:
+            return fixture_plan(json.loads(messages[-1]["content"])["question"])
+        if schema and "followup_ids" in schema["properties"]:
+            data = json.loads(messages[-1]["content"])
+            assert data["agents"][0]["name"] == "general"
+            return {"content": json.dumps({"followup_ids": [item["id"] for item in data["proposed_followups"]]})}
+        if schema is None:
+            return await model(messages)
+        return await model(messages, schema=schema)
+    return chat
+
+
 @pytest.fixture
 def research_app(tmp_path, monkeypatch):
     monkeypatch.delenv("INVESTMENT_NEWS_FEEDS", raising=False)
@@ -28,9 +88,12 @@ def research_app(tmp_path, monkeypatch):
     app.state.agent_clock = now
 
     async def empty_synthesis(messages, *, schema):
-        return {"content": '{"claims": [], "further_research": []}'}
+        data = json.loads(messages[-1]["content"])
+        followups = [{"scope_id": scope, "reason": "missing_details"}
+                     for scope in data.get("available_supplemental_scopes", {}) if not data["evidence"]]
+        return {"content": json.dumps({"claims": [], "further_research": followups})}
 
-    monkeypatch.setattr(app.state.agent_model, "chat", empty_synthesis)
+    monkeypatch.setattr(app.state.agent_model, "chat", with_planner(empty_synthesis))
     return app
 
 
@@ -152,7 +215,7 @@ def test_news_reuses_document_embeddings_and_summary_and_labels_missing_body(res
     monkeypatch.setattr(research.provider, "search", discover)
     monkeypatch.setattr(research.provider, "fetch_body", fetch)
     monkeypatch.setattr(model, "embed", embed)
-    monkeypatch.setattr(model, "chat", chat)
+    monkeypatch.setattr(model, "chat", with_planner(chat))
     with TestClient(research_app) as client:
         for _ in range(2):
             response = client.post("/api/agent/chat", json={"question": "Find news about Mars exploration"})
@@ -201,7 +264,7 @@ def test_polymarket_matches_exact_event_and_fetches_history_only_for_match(resea
 def test_general_public_search_and_portfolio_fan_out_preserve_privacy_and_citations(research_app, monkeypatch):
     import asyncio
 
-    from app.agent.agents import portfolio
+    from app.agent import normalization as portfolio
 
     provider = research_app.state.financial_research.provider
     now = research_app.state.agent_clock()
@@ -234,7 +297,7 @@ def test_general_public_search_and_portfolio_fan_out_preserve_privacy_and_citati
     monkeypatch.setattr(portfolio, "holdings", holdings)
     monkeypatch.setattr(provider, "search", search)
     monkeypatch.setattr(provider, "fetch", fetch)
-    monkeypatch.setattr(research_app.state.agent_model, "chat", synthesize)
+    monkeypatch.setattr(research_app.state.agent_model, "chat", with_planner(synthesize))
     with TestClient(research_app) as client:
         record(client, quantity="777")
         response = client.post("/api/agent/chat", json={"question": "Show my holdings; Search the web for Mars rover camera"})
@@ -328,13 +391,13 @@ def test_synthesis_supplemental_search_reuses_citations_and_rejects_unsupported_
         if "E3" in ids:
             claims.append({"kind": "conflict", "text": "The camera report lists 3 sites and the archive lists 4.",
                            "citations": [cited, "E3"]})
-        suggestions = [{"scope_id": "verify-2", "reason": "missing_details"},
+        suggestions = [{"scope_id": "general-followup-1", "reason": "missing_details"},
                        {"scope_id": "verify-4", "reason": "stale_evidence"}]
         return {"content": json.dumps({"claims": claims, "further_research": suggestions})}
 
     monkeypatch.setattr(research.provider, "search", search)
     monkeypatch.setattr(research.provider, "fetch", fetch)
-    monkeypatch.setattr(research_app.state.agent_model, "chat", synthesize)
+    monkeypatch.setattr(research_app.state.agent_model, "chat", with_planner(synthesize))
     with TestClient(research_app) as client:
         record(client, quantity="777")
         response = client.post("/api/agent/chat", json={
@@ -346,8 +409,8 @@ def test_synthesis_supplemental_search_reuses_citations_and_rejects_unsupported_
     assert result["mode"] == "hybrid"
     assert requests == ["mars rover camera", "mars rover camera official sources"]
     assert len(prompts) == 2
-    assert list(prompts[0]["available_supplemental_scopes"]) == ["verify-2"]
-    assert prompts[1]["available_supplemental_scopes"] == {}
+    assert list(prompts[0]["available_supplemental_scopes"]) == ["general-followup-1"]
+    assert list(prompts[1]["available_supplemental_scopes"]) == ["general-followup-2"]
     assert [source["id"] for source in result["sources"]] == ["E1", "E2", "E3"]
     assert result["sections"][0] == {
         "title": "Research findings",
@@ -363,7 +426,7 @@ def test_failed_synthesis_keeps_evidence_even_for_single_agent(research_app, mon
     async def unavailable(*args, **kwargs):
         raise OllamaError("Local model unavailable")
 
-    monkeypatch.setattr(research_app.state.agent_model, "chat", unavailable)
+    monkeypatch.setattr(research_app.state.agent_model, "chat", with_planner(unavailable))
     with TestClient(research_app) as client:
         record(client)
         usual = client.post("/api/agent/chat", json={"question": "Show my holdings"}).json()
@@ -503,7 +566,7 @@ def test_independent_supplemental_searches_reach_provider_in_parallel(research_a
                           "europa mission official sources"} and len(calls) == 4
     assert any(
         {agent["id"] for agent in event["workflow"]["agents"] if agent["status"] == "running"}
-        >= {"verify-1", "verify-2"}
+        >= {"general-followup-1", "general-followup-2"}
         for event in events if event["type"] == "workflow"
     )
 
@@ -517,9 +580,9 @@ def test_conversation_approval_and_semantic_route_survive_reopening(research_app
     async def classify(messages, *, schema):
         if "claims" in schema["properties"]:
             return {"content": '{"claims": [], "further_research": []}'}
-        assert "selections" in schema["properties"]
+        assert "general_topic" in schema["properties"]
         calls.append("routing")
-        return {"content": '{"selections":[{"clause":0,"route":"holdings"}]}'}
+        return plan_reply(("holdings", {}))
 
     monkeypatch.setattr(research_app.state.agent_model, "chat", classify)
     body = {"id": str(uuid4()), "question": "Which investments do I currently own?", "approval_required": True}
@@ -528,7 +591,7 @@ def test_conversation_approval_and_semantic_route_survive_reopening(research_app
         path = "/api/agent/conversations/" + client.post("/api/agent/conversations").json()["id"]
         assert client.post(path + "/messages", json=body).status_code == 409
         turn = client.get(path).json()["turns"][0]
-        assert turn["pending_approval"] == "portfolio-1"
+        assert turn["pending_approval"] == "task-1"
         assert turn["status"] == "interrupted"
         assert not turn["activity"]
 
@@ -547,19 +610,28 @@ def test_conversation_approval_and_semantic_route_survive_reopening(research_app
         assert db.execute("SELECT COUNT(*) FROM writes").fetchone()[0] == 0
 
 
-def test_semantic_selection_cannot_send_private_context_or_model_authored_arguments(research_app, monkeypatch):
-    from app.agent.research_agents import plan_research, recognize_intent
-    import asyncio
+def test_model_plan_cannot_send_private_or_invented_search_topics(research_app, monkeypatch):
+    async def plan(messages, *, schema):
+        if "general_topic" in schema["properties"]:
+            return plan_reply(("holdings", {}), topic="private portfolio 777 shares",
+                              additional=["a topic from an earlier turn"])
+        return {"content": '{"claims":[],"further_research":[]}'}
 
-    async def bad_classifier(messages, *, schema):
-        return {"content": '{"selections":[{"clause":0,"route":"general"}],"query":"inject a different query"}'}
+    async def outbound(*args, **kwargs):
+        pytest.fail("A private or invented topic reached the search provider")
 
-    monkeypatch.setattr(research_app.state.agent_model, "chat", bad_classifier)
-    model = research_app.state.agent_model
-    assert asyncio.run(recognize_intent("Who developed the first telescope?", model)) == []
-    assert plan_research("Summarize my private portfolio value and the outlook", [["general"]]) == []
-    assert plan_research("Researchers published findings about telescope optics", [["general"]])[0].public_query \
-        == "researchers published findings telescope optics"
+    monkeypatch.setattr(research_app.state.agent_model, "chat", plan)
+    monkeypatch.setattr(research_app.state.financial_research.provider, "search", outbound)
+    with TestClient(research_app) as client:
+        record(client, quantity="777")
+        response = client.post("/api/agent/chat", json={
+            "question": "Show my private portfolio with 777 shares",
+            "previous_questions": ["a topic from an earlier turn"],
+        })
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert any("777" in source["text"] for source in result["sources"])
+        assert [task["tool"] for task in result["workflow"]["agents"] if task["agent"] == "general"] == []
 
 
 def test_news_index_cross_language_ranking_and_model_change(research_app, monkeypatch):
@@ -621,10 +693,8 @@ def test_direct_draft_is_reviewed_by_synthesis_before_final_output(research_app,
             calls.append("draft")
             return {"content": "A draft greeting."}
         props = schema["properties"]
-        if "selections" in props:
-            return {"content": '{"selections":[{"clause":0,"route":"unsupported"}]}'}
-        if "tasks" in props:
-            return {"content": '{"tasks":[{"action":"direct"}]}'}
+        if "general_topic" in props:
+            return plan_reply(("direct", {}))
         assert "answer" in props
         calls.append("review")
         assert json.loads(messages[1]["content"])["draft"] == "A draft greeting."
@@ -665,8 +735,8 @@ def test_discovered_calendar_events_feed_the_dependent_market_task(research_app,
         )]}, checked_at=calendar.clock())
 
     async def model(messages, *, schema):
-        if "selections" in schema["properties"]:
-            return {"content": '{"selections":[{"clause":0,"route":"calendar_with_odds"}]}'}
+        if "general_topic" in schema["properties"]:
+            return plan_reply(("discover_events", {"days": 14}), ("match_event_odds", {"depends_on": ["task-1"]}))
         return {"content": '{"claims":[],"further_research":[]}'}
 
     monkeypatch.setattr(calendar.provider, "load", load)
