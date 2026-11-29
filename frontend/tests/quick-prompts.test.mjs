@@ -175,6 +175,35 @@ test('shows live request status separately from background cache and retains sou
   assert.equal(await page.getByRole('link', { name: 'Example source' }).getAttribute('href'), 'https://example.com/public')
 })
 
+test('renders synthesized analysis in model order with a cited comparison table', async t => {
+  const { page } = await fixture({
+    result: {
+      ...answer, mode: 'hybrid', direct_answer: null, sections: [],
+      paragraphs: [
+        { text: 'I would keep the purchase funds in cash.', citations: ['E1'] },
+        { heading: 'Tradeoffs', text: '| Option | Main risk |\n| --- | --- |\n| Cash | Missed upside |',
+          citations: ['E1'] },
+      ],
+      sources: [{ id: 'E1', kind: 'portfolio', title: 'Portfolio evidence', text: 'Cash is needed for a purchase.',
+        retrieved_at: now, stale: false }],
+    },
+  }, t)
+  await page.getByLabel('Your question').fill('How should I set aside the purchase funds?')
+  await page.getByRole('button', { name: 'Ask Gemma' }).click()
+  await page.getByText('I would keep the purchase funds in cash.').waitFor()
+  await page.getByRole('columnheader', { name: 'Main risk' }).waitFor()
+  await page.getByRole('cell', { name: 'Missed upside' }).waitFor()
+  const opening = await page.getByText('I would keep the purchase funds in cash.').evaluate(
+    paragraph => Boolean(paragraph.compareDocumentPosition(document.querySelector('.agent-analysis-table')) &
+      Node.DOCUMENT_POSITION_FOLLOWING))
+  assert.equal(opening, true)
+  const citation = page.locator('.agent-analysis-table').getByRole('link', { name: 'Source E1' })
+  await citation.click()
+  const source = page.locator(':target')
+  await source.getByText('View evidence').click()
+  await source.getByText('Cash is needed for a purchase.').waitFor()
+})
+
 test('keeps concurrent chat and background work visible in the global dashboard', async t => {
   const running = agent => ({ id: agent, agent, status: 'running', cache: [] })
   const { page } = await fixture({ systemStatus: {

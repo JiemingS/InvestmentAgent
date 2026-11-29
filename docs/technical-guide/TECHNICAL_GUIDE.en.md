@@ -65,7 +65,7 @@ Ollama runs inference locally. FastAPI's research adapters make the outbound req
 
 ## 6. Agent loop and MCP setup
 
-The default [LangGraph workflow](../../backend/app/agent/workflow.py) validates the Supervisor's plan and runs independent Agent I/O in parallel. The Supervisor bounds tool work and supplemental research. Validated synthesis and source references are assembled locally. Saved chats can resume using existing SQLite checkpoints and can wait for human approval.
+The default [LangGraph workflow](../../backend/app/agent/workflow.py) validates the Supervisor's plan and runs independent Agent I/O in parallel. The Supervisor bounds tool work and supplemental research. Synthesis independently assesses material evidence gaps. The Supervisor can send a gap to a specialist or General, and LangGraph merges the returned evidence for reassessment. The final response carries validated citations and any unresolved gaps. Saved chats can resume using existing SQLite checkpoints and can wait for human approval.
 
 LangGraph is the sole executor. The global Agent status panel shows chat runs and background jobs separately. Existing history remains readable and saved LangGraph requests can resume from their checkpoint.
 
@@ -102,6 +102,12 @@ uv --directory backend run --locked pytest
 npm.cmd --prefix frontend run typecheck
 npm.cmd --prefix frontend run build
 npm.cmd --prefix frontend test
+```
+
+Run the evidence-gap smoke test with local Ollama and network access. It uses a temporary ledger and verifies the streamed Supervisor and General activity, the synthesis snapshot, and final citations.
+
+```powershell
+uv --directory backend run --locked python -m validation.evidence_gap_smoke
 ```
 
 Install locked frontend dependencies first with `npm.cmd --prefix frontend ci`. The browser tests accept a `CHROME_PATH` override. For a live integration check, start the app with temporary databases and try a general question, a public news question, and a mixed ledger-and-news question. Inspect the tool activity and citations for each.

@@ -32,7 +32,7 @@ def _invoke(operation, *args):
         raise HTTPException(409, str(error)) from error
 
 
-def _context(turns: list[Turn]) -> list[ContextTurn]:
+def _context(turns: list[Turn], *, include_synthesis: bool = False) -> list[ContextTurn]:
     remaining = 4800
     selected = []
     for turn in reversed(turns):
@@ -43,6 +43,8 @@ def _context(turns: list[Turn]) -> list[ContextTurn]:
         if turn.result:
             if turn.result.mode == "direct":
                 answer = turn.result.direct_answer or ""
+            elif include_synthesis and turn.result.paragraphs:
+                answer = "\n".join(paragraph.text for paragraph in turn.result.paragraphs)
             else:
                 # Only facts formed by local adapters. Never replay external excerpts,
                 # external titles or model interpretations to the tool-enabled model.
@@ -311,7 +313,7 @@ async def _send_message(request, conversation_id, body, progress, workflow_progr
                                       None, normalized, expected_latest)
     if attempt is not None and turn.workflow_enabled:
         jobs = _restore_jobs(turn, state.agent_model)
-    history = _context(previous)
+    history = _context(previous, include_synthesis=True)
     chat_input = ChatInput(question=turn.question, previous_questions=[item.question for item in history])
 
     if attempt is None:

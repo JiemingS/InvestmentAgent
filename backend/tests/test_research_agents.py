@@ -65,7 +65,7 @@ def fixture_plan(question):
             raise AssertionError(question)
 
 
-def with_planner(model):
+def with_planner(model, *, audit=None):
     async def chat(messages, *, schema=None):
         if schema and "general_topic" in schema["properties"]:
             return fixture_plan(json.loads(messages[-1]["content"])["question"])
@@ -73,6 +73,10 @@ def with_planner(model):
             data = json.loads(messages[-1]["content"])
             assert data["agents"][0]["name"] == "general"
             return {"content": json.dumps({"followup_ids": [item["id"] for item in data["proposed_followups"]]})}
+        if schema and set(schema["properties"]) == {"evidence_gaps"}:
+            return {"content": '{"evidence_gaps": []}'}
+        if schema and "issues" in schema["properties"]:
+            return await audit(messages) if audit else {"content": '{"issues": []}'}
         if schema is None:
             return await model(messages)
         return await model(messages, schema=schema)
@@ -383,7 +387,7 @@ def test_synthesis_supplemental_search_reuses_citations_and_rejects_unsupported_
         cited = next(item["id"] for item in data["evidence"] if item["title"] == same.title)
         claims = [
             {"kind": "observation", "text": "The camera photographed 3 sites.", "citations": [cited]},
-            {"kind": "observation", "text": "The camera photographed 999 sites.", "citations": [cited]},
+            {"kind": "prediction", "text": "There is a 99% chance of new photos.", "citations": [cited]},
             {"kind": "observation", "text": "This uses a nonexistent source.", "citations": ["E999"]},
             {"kind": "conflict", "text": "The mission sources disagree.", "citations": [cited]},
             {"kind": "observation", "text": "Read the [wrong source](https://elsewhere.example/).", "citations": [cited]},
@@ -391,6 +395,14 @@ def test_synthesis_supplemental_search_reuses_citations_and_rejects_unsupported_
         if "E3" in ids:
             claims.append({"kind": "conflict", "text": "The camera report lists 3 sites and the archive lists 4.",
                            "citations": [cited, "E3"]})
+        if feedback := data.get("validation_feedback"):
+            assert [item["paragraph"] for item in feedback] == [2, 3, 4, 5]
+            assert data["previous_draft"]["claims"][0] == {**claims[0], "heading": None}
+            claims = [claims[0], {
+                "kind": "prediction",
+                "text": "The survey could document more sites if the camera remains in operation.",
+                "citations": [cited],
+            }, *claims[5:]]
         suggestions = [{"scope_id": "general-followup-1", "reason": "missing_details"},
                        {"scope_id": "verify-4", "reason": "stale_evidence"}]
         return {"content": json.dumps({"claims": claims, "further_research": suggestions})}
@@ -408,18 +420,186 @@ def test_synthesis_supplemental_search_reuses_citations_and_rejects_unsupported_
     result = response.json()
     assert result["mode"] == "hybrid"
     assert requests == ["mars rover camera", "mars rover camera official sources"]
-    assert len(prompts) == 2
+    assert len(prompts) == 4
     assert list(prompts[0]["available_supplemental_scopes"]) == ["general-followup-1"]
-    assert list(prompts[1]["available_supplemental_scopes"]) == ["general-followup-2"]
+    assert list(prompts[2]["available_supplemental_scopes"]) == ["general-followup-2"]
     assert [source["id"] for source in result["sources"]] == ["E1", "E2", "E3"]
-    assert result["sections"][0] == {
-        "title": "Research findings",
-        "items": [{"text": "The camera photographed 3 sites.", "citations": ["E2"]}],
-    }
-    assert result["sections"][1]["title"] == "Source disagreements"
-    assert result["sections"][1]["items"][0]["citations"] == ["E2", "E3"]
-    assert result["synthesis_input"] == prompts[1]["evidence"]
+    assert result["sections"] == []
+    assert result["paragraphs"] == [
+        {"heading": None, "text": "The camera photographed 3 sites.", "citations": ["E2"]},
+        {"heading": None, "text": "The survey could document more sites if the camera remains in operation.",
+         "citations": ["E2"]},
+        {"heading": None, "text": "The camera report lists 3 sites and the archive lists 4.",
+         "citations": ["E2", "E3"]},
+    ]
+    assert result["synthesis_input"] == prompts[-1]["evidence"]
     assert sum(row["tool"] == "verify_public_sources" and row["status"] == "ok" for row in result["activity"]) == 1
+
+
+@pytest.mark.parametrize(("kind", "text"), [
+    ("observation", "The account holds 2 shares."),
+    ("inference", "Holding a single position concentrates exposure to that asset."),
+    ("recommendation", "If near-term spending is the priority, set aside that cash before adding exposure."),
+    ("prediction", "If the asset weakens, I expect the account value to fall unless cash offsets the loss."),
+])
+def test_synthesis_preserves_natural_analysis(research_app, monkeypatch, kind, text):
+    async def synthesize(messages, *, schema):
+        data = json.loads(messages[-1]["content"])
+        source = data["evidence"][0]["id"]
+        return {"content": json.dumps({"claims": [
+            {"kind": kind, "text": text, "citations": [source]},
+            {"kind": "limitation", "text": "No external market forecast was supplied.", "citations": []},
+        ], "further_research": []})}
+
+    monkeypatch.setattr(research_app.state.agent_model, "chat", with_planner(synthesize))
+    with TestClient(research_app) as client:
+        record(client)
+        response = client.post("/api/agent/chat", json={"question": "Show my holdings"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["mode"] == "hybrid"
+    assert result["sections"] == []
+    assert [item["text"] for item in result["paragraphs"]] == [text, "No external market forecast was supplied."]
+    assert result["paragraphs"][0]["citations"] == [result["sources"][0]["id"]]
+    assert result["workflow"]["research_round"] == 0
+
+
+def test_semantic_audit_repairs_unsupported_performance_attribution(research_app, monkeypatch):
+    original = "The holdings gained in value over the past week."
+    corrected = "The position remains exposed to price moves, but its weekly return is unknown."
+    review_calls = []
+
+    async def audit(messages):
+        data = json.loads(messages[-1]["content"])
+        [paragraph] = data["paragraphs"]
+        assert paragraph["citations"] == [data["evidence"][0]["id"]]
+        review_calls.append(paragraph["text"])
+        feedback = [{"paragraph": 1, "issue": "The holding record does not contain weekly performance."}]
+        return {"content": json.dumps({"issues": feedback if paragraph["text"] == original else []})}
+
+    async def synthesize(messages, *, schema):
+        data = json.loads(messages[-1]["content"])
+        if feedback := data.get("validation_feedback"):
+            assert "does not contain weekly performance" in feedback[0]["issue"]
+            assert data["previous_draft"]["claims"][0]["text"] == original
+        return {"content": json.dumps({"claims": [{
+            "kind": "inference", "text": corrected if feedback else original,
+            "citations": [data["evidence"][0]["id"]],
+        }], "further_research": []})}
+
+    monkeypatch.setattr(research_app.state.agent_model, "chat", with_planner(synthesize, audit=audit))
+    with TestClient(research_app) as client:
+        record(client)
+        response = client.post("/api/agent/chat", json={"question": "Show my holdings"})
+    assert response.status_code == 200, response.text
+    assert review_calls == [original, corrected]
+    assert response.json()["paragraphs"][0]["text"] == corrected
+
+
+@pytest.mark.parametrize("outcome", ["resolved", "exhausted", "later_draft_degrades"])
+def test_personalized_advice_recovers_public_macro_evidence(research_app, monkeypatch, outcome):
+    question = "能根据我的投资记录和最近的美国经济情况，给我一点投资建议吗？"
+    gap = {
+        "missing_information": "最近的美国已发布宏观数据与市场背景",
+        "importance": "会影响对组合风险和建议的判断",
+        "subquestion": "近期通胀和市场情况如何？",
+        "research_direction": "补查公开美国数据与市场分析",
+    }
+    queries, synthesis_inputs, reviews = [], [], []
+    resolved = outcome == "resolved"
+
+    async def search(query, days, checked, *, news_only):
+        queries.append(query)
+        assert "777" not in query and "投资记录" not in query
+        if outcome == "exhausted" or len(queries) > 1:
+            return []
+        return [Article(id="macro", title="US macro update", url="https://example.com/macro",
+                        publisher="Fixture", retrieved_at=checked, evidence="Inflation eased in the latest release.")]
+
+    async def fetch(url):
+        return url, "The latest inflation release showed easing price pressures."
+
+    async def chat(messages, *, schema=None):
+        data = json.loads(messages[-1]["content"])
+        properties = schema["properties"]
+        if "general_topic" in properties:
+            assert data["question"] == question
+            return plan_reply(("holdings", {}), ("discover_events", {"days": 14}))
+        if "followup_ids" in properties:
+            assert data["evidence_gaps"] == [gap]
+            options = {item["id"]: item for item in data["proposed_followups"]}
+            choice = "gap-us-data" if not reviews else "gap-us-outlook"
+            assert options[choice]["agent"] == "general"
+            reviews.append(choice)
+            return {"content": json.dumps({"followup_ids": [choice]})}
+        if set(properties) == {"evidence_gaps"}:
+            found = any(item["title"] == "US macro update" for item in data["evidence"])
+            return {"content": json.dumps({"evidence_gaps": [] if found and resolved else [gap]})}
+        if "issues" in properties:
+            return {"content": '{"issues": []}'}
+        synthesis_inputs.append(data)
+        macro = next((item for item in data["evidence"] if item["title"] == "US macro update"), None)
+        holding = next(item for item in data["evidence"] if item["category"] == "portfolio")
+        if macro and (resolved or len(queries) == 1):
+            claims = [{"kind": "recommendation", "text": "可先核对持仓集中度，再决定是否调整配置。",
+                       "citations": [holding["id"], macro["id"]]}]
+        else:
+            claims = [{"kind": "limitation", "text": "当前资料缺少近期美国已发布宏观数据。", "citations": []}]
+        return {"content": json.dumps({"claims": claims, "further_research": [],
+                                        "evidence_gaps": []})}
+
+    provider = research_app.state.financial_research.provider
+    monkeypatch.setattr(provider, "search", search)
+    monkeypatch.setattr(provider, "fetch", fetch)
+    monkeypatch.setattr(research_app.state.agent_model, "chat", chat)
+    with TestClient(research_app) as client:
+        record(client, quantity="777")
+        response = client.post("/api/agent/chat?stream=true&events=v1", json={"question": question})
+    assert response.status_code == 200, response.text
+    events = [json.loads(line) for line in response.text.splitlines()]
+    result = events[-1]["result"]
+    workflow = result["workflow"]
+    assert workflow["research_round"] == (1 if resolved else 2)
+    assert len(queries) == len(set(queries)) == workflow["research_round"]
+    assert len(synthesis_inputs) == workflow["research_round"] + 1
+    assert synthesis_inputs[0]["available_supplemental_scopes"] == {}
+    assert any(a["agent"] == "general" and a["tool"] == "verify_public_sources"
+               and a["status"] == "completed" for a in workflow["agents"])
+    frames = [event["workflow"] for event in events if event["type"] == "workflow"]
+    stages = [frame["stage"] for frame in frames]
+    supplement = stages.index("supplemental_research")
+    assert stages.index("synthesis") < supplement < stages.index("synthesis", supplement)
+    assert stages.index("synthesis", supplement) < stages.index("formatting")
+    if outcome != "exhausted":
+        macro = next(item for item in result["sources"] if item["title"] == "US macro update")
+        assert macro["id"] in result["paragraphs"][0]["citations"]
+    if not resolved:
+        assert any(gap["missing_information"] in warning for warning in result["warnings"])
+
+
+def test_synthesis_can_explain_a_gap_without_evidence(research_app, monkeypatch):
+    async def search(*args, **kwargs):
+        return []
+
+    async def synthesize(messages, *, schema):
+        data = json.loads(messages[-1]["content"])
+        assert data["evidence"] == []
+        return {"content": json.dumps({"claims": [{
+            "kind": "limitation",
+            "text": "I could not verify the camera specifications from the available sources.",
+            "citations": [],
+        }], "further_research": []})}
+
+    monkeypatch.setattr(research_app.state.financial_research.provider, "search", search)
+    monkeypatch.setattr(research_app.state.agent_model, "chat", with_planner(synthesize))
+    with TestClient(research_app) as client:
+        response = client.post("/api/agent/chat", json={"question": "Search the web for Mars rover camera"})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["sources"] == []
+    assert result["paragraphs"][0]["text"].startswith("I could not verify")
+    assert result["paragraphs"][0]["citations"] == []
+    assert result["workflow"]["research_round"] == 0
 
 
 def test_failed_synthesis_keeps_evidence_even_for_single_agent(research_app, monkeypatch):
@@ -578,6 +758,8 @@ def test_conversation_approval_and_semantic_route_survive_reopening(research_app
     calls = []
 
     async def classify(messages, *, schema):
+        if set(schema["properties"]) == {"evidence_gaps"}:
+            return {"content": '{"evidence_gaps": []}'}
         if "claims" in schema["properties"]:
             return {"content": '{"claims": [], "further_research": []}'}
         assert "general_topic" in schema["properties"]

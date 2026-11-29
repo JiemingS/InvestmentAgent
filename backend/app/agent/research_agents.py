@@ -14,23 +14,33 @@ from ..observability import CacheInfo, CacheTrace, WorkflowTrace, trace_cache
 from ..research.mcp_research import RetryableResearchError
 
 from .agents.common import Job, ResearchContext, public_topic
-from .agents.economic import economic_discovery_plan, economic_plan
-from .agents.final_output import format_result
+from .agents.economic import economic_discovery_plan, economic_plan, economic_report
+from .agents.final_output import format_result, validate_draft
 from .agents.general import general_plan, general_report
 from .agents.market_review import MARKET_QUERY, market_review_plan
 from .agents.news import news_plan, news_report
 from .agents.polymarket import prediction_plan
 from .agents.portfolio import PORTFOLIO_ANALYSIS, PORTFOLIO_CHART, portfolio_plan
-from .agents.synthesis import Claim, analyze, review_direct, validate_claims
+from .agents.synthesis import Claim, SynthesisDraft, analyze, assess_evidence, review_direct
 from .evidence import EvidenceRegistry
 from .models import ChatResult, ContextTurn, Evidence, ToolActivity
 from .normalization import explicit_task
 from .ollama import Ollama, OllamaError
 from .planner import select_followups
 from .registry import AGENT_REGISTRY
-from .public_search import PRIVATE, PRIVATE_NUMBER, SECRET, query_signature, scoped_query
+from .public_search import PRIVATE, PRIVATE_NUMBER, SECRET, public_clauses, query_signature, scoped_query
 from .tools import NO_PUBLIC_SEARCH_RESULTS, ToolResult
 from .workflow import ResearchHooks, State, Task, TaskProgress, TemporaryTaskError, run_request_plan
+
+# These service-owned public scopes are selectable by the Supervisor. Gap text and ledger data
+# stay local and never become search terms.
+PUBLIC_GAP_TOPICS = {
+    "gap-us-data": "latest US economic data inflation GDP employment Federal Reserve",
+    "gap-us-markets": "latest US stock market news treasury yields inflation Federal Reserve",
+    "gap-us-outlook": "recent US economic outlook growth inflation monetary policy analysis",
+    "gap-us-policy": "Federal Reserve latest FOMC statement federal funds target range monetary policy",
+}
+
 
 SYNTHESIS_PREFIX = re.compile(r"^\s*(?:synthesize|compare evidence|综合分析)\s*[:：]\s*", re.I)
 
@@ -164,6 +174,37 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
             supplemental[scope] = Task(id=scope, handler=scope, seconds=28, search_calls=3)
             scope_origins[scope] = origin
 
+    gap_options: dict[str, str] = {}
+    retry_origins: dict[str, str] = {}
+
+    def add_gap_option(key: str, job: Job, topic: str) -> None:
+        planned[key] = job
+        supplemental[key] = Task(id=key, handler=key, seconds=job.seconds, search_calls=job.search_calls)
+        gap_options[key] = topic
+
+    public_topics = dict(PUBLIC_GAP_TOPICS)
+    for index, clause in enumerate(public_clauses(ctx.question)[:2], 1):
+        if len(clause) <= 160 and not RESEARCH_BLOCK.search(clause):
+            if topic := public_topic(ctx.question, clause):
+                public_topics[f"gap-public-{index}"] = topic
+    for key, topic in public_topics.items():
+        add_gap_option(key, Job("general", "verify_public_sources",
+                                lambda ctx, query=topic: general_report(ctx, query),
+                                28, search_calls=3, question=topic, public_query=topic), topic)
+    for event in ("cpi", "jobs report", "gdp"):
+        if not any((job.parameters or {}).get("event") == event and
+                   (job.parameters or {}).get("timing", "latest") == "latest" for job in jobs):
+            add_gap_option(f"gap-release-{event.replace(' ', '-')}",
+                           Job("economic", "get_economic_events",
+                               lambda ctx, kind=event: economic_report(ctx, kind, "latest"), 28, search_calls=1),
+                           f"Latest official US {event} reading")
+    for origin, job in tuple(planned.items()):
+        if origin not in supplemental and not job.public_query and not job.dependencies and not job.dependency:
+            if job.agent in {"portfolio", "economic"}:
+                key = f"gap-retry-{origin}"
+                add_gap_option(key, job, f"Retry {job.name} after missing, stale or failed evidence")
+                retry_origins[key] = origin
+
     def publish(activity: ToolActivity):
         activities.append(activity)
         if progress:
@@ -257,9 +298,14 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
             if planned[origin].agent == "general"
             and any(ctx.evidence[key].excerpt and not ctx.evidence[key].stale for key in grouped.get(scope, []))
         }
+        public_gap_recovered = any(
+            scope in grouped and planned[scope].agent == "general" and
+            any(ctx.evidence[key].excerpt and not ctx.evidence[key].stale for key in grouped[scope])
+            for scope in gap_options
+        )
         return [*warnings, *(warning for task_id, messages in researched_warnings.items() for warning in messages
-                             if task_id not in recovered
-                             or warning != NO_PUBLIC_SEARCH_RESULTS)]
+                             if (task_id not in recovered or warning != NO_PUBLIC_SEARCH_RESULTS)
+                             and (not public_gap_recovered or warning != "No public news search scope was approved."))]
 
     def restore_synthesis(state: State) -> None:
         nonlocal claims, snapshot, direct_answer
@@ -272,11 +318,12 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
                 if message not in warnings:
                     warnings.append(message)
 
-    def synthesis_update(followups: list[str], queries: dict[str, str] | None = None) -> dict:
+    def synthesis_update(followups: list[str], queries: dict[str, str] | None = None,
+                         reasons: dict[str, str] | None = None, gaps: list[dict] | None = None) -> dict:
         return {"proposed_followups": followups, "synthesis_state": {
             "claims": [claim.model_dump(mode="json") for claim in claims],
             "snapshot": snapshot, "warnings": warnings.copy(), "direct_answer": direct_answer,
-            "followup_queries": queries or {},
+            "followup_queries": queries or {}, "followup_reasons": reasons or {}, "evidence_gaps": gaps or [],
         }}
 
     async def synthesize(state: State) -> dict:
@@ -284,7 +331,9 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
         collect(state)
         restore_synthesis(state)
         trace.phase("synthesis", research_round=state["research_round"])
-        available = {scope: planned[scope].public_query or "" for scope in supplemental if scope not in grouped and supplemental[scope].search_calls <= state["searches_remaining"]}
+        available = {scope: planned[scope].public_query or "" for scope in supplemental if scope not in grouped and scope not in gap_options and supplemental[scope].search_calls <= state["searches_remaining"]}
+        if state["research_round"] >= state["max_research_rounds"]:
+            available = {}
         if dynamic:
             first_by_origin = {}
             for scope in available:
@@ -313,26 +362,47 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
                     else:
                         trace.task("synthesis", "synthesis", "completed")
                     return synthesis_update([])
-        if (not ctx.evidence and not available) or remaining <= 3:
-            reason = "evidence_unavailable" if not ctx.evidence and direct_answer is None else "deadline"
-            if reason == "deadline":
-                warnings.append("The turn deadline left insufficient time for model synthesis.")
-            trace.task("synthesis", "synthesis", "failed", error_code=reason)
-            return synthesis_update(missing)
+        if remaining <= 3:
+            warnings.append("The turn deadline left insufficient time for model synthesis.")
+            trace.task("synthesis", "synthesis", "failed", error_code="deadline")
+            return synthesis_update(missing, gaps=state.get("synthesis_state", {}).get("evidence_gaps"))
 
         proposed = []
         queries = {}
+        reasons = {}
         evidence = registry.snapshot(grouped.values())
         activity_id = len(indexed) + state["research_round"] + 1
         publish(ToolActivity(id=activity_id, tool="synthesize_research", status="running", at=ctx.now()))
         begin = monotonic()
         trace.task("synthesis", "synthesis", "running", tool="synthesize_research",
                    attempt=state["research_round"] + 1, error_code=None, duration_ms=None)
+        inputs = (
+            model, ctx.question, history, evidence, available, current_warnings(),
+            {key: outcome["status"] for key, outcome in state["outcomes"].items()},
+        )
+        assessment = None
         try:
             with GATEWAY.actor("synthesis"):
-                async with asyncio.timeout(min(25, remaining - 1)):
-                    draft = await analyze(model, ctx.question, history, evidence, available, current_warnings(),
-                                          {key: outcome["status"] for key, outcome in state["outcomes"].items()})
+                async with asyncio.timeout(min(22, remaining - 2)):
+                    assessment = await assess_evidence(model, ctx.question, history, evidence, inputs[-1])
+        except (OllamaError, TimeoutError, ValidationError):
+            # The synthesis draft can still carry gaps if the separate assessment is unavailable.
+            pass
+        repaired_schema = False
+        draft: SynthesisDraft | None = None
+        can_research = state["research_round"] < state["max_research_rounds"] and state["searches_remaining"] > 0
+        try:
+            async with asyncio.timeout(min(55, state["deadline"] - time() - (10 if assessment and can_research else 1))):
+                with GATEWAY.actor("synthesis"):
+                    try:
+                        draft = await analyze(*inputs, assessment=assessment)
+                    except ValidationError as error:
+                        repaired_schema = True
+                        issues = [{"field": list(item["loc"]), "issue": item["type"]}
+                                  for item in error.errors(include_input=False)[:8]]
+                        draft = await analyze(*inputs, assessment=assessment, feedback=issues)
+                with GATEWAY.actor("final_output"):
+                    accepted, feedback = await validate_draft(model, draft, evidence, registry)
         except (OllamaError, TimeoutError, ValidationError) as error:
             warnings.append("Local synthesis was unavailable. The verified evidence is still shown.")
             trace.task("synthesis", "synthesis", "failed", duration_ms=round((monotonic() - begin) * 1000),
@@ -341,9 +411,37 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
                                  status="timeout" if isinstance(error, TimeoutError) else "error",
                                  at=ctx.now(), duration_ms=round((monotonic() - begin) * 1000)))
         else:
-            snapshot = evidence
-            claims = validate_claims(draft.claims, snapshot, registry)
-            trace.task("synthesis", "synthesis", "completed", duration_ms=round((monotonic() - begin) * 1000))
+            proposed_draft = draft
+            unresolved = feedback
+            for _ in range(0 if repaired_schema else 2):
+                if ((assessment or draft.evidence_gaps) and state["research_round"] < state["max_research_rounds"] and
+                        state["searches_remaining"] >= 3):
+                    break
+                if not unresolved or (repair_time := state["deadline"] - time() - 2) <= 3:
+                    break
+                try:
+                    async with asyncio.timeout(min(45, repair_time)):
+                        with GATEWAY.actor("synthesis"):
+                            proposed_draft = await analyze(*inputs, assessment=assessment,
+                                                           previous=proposed_draft, feedback=unresolved)
+                        with GATEWAY.actor("final_output"):
+                            revised_claims, unresolved = await validate_draft(model, proposed_draft, evidence, registry)
+                except (OllamaError, TimeoutError, ValidationError):
+                    break
+                if revised_claims and (not unresolved or len(revised_claims) > len(accepted)):
+                    draft, accepted, feedback = proposed_draft, revised_claims, unresolved
+            if feedback:
+                warnings.append("Some of the analysis could not be verified against the available evidence.")
+            # A gap-only draft must not erase an already validated, cited answer from
+            # an earlier round. The latest assessment still controls the final gap notice.
+            if any(claim.citations for claim in accepted) or not any(claim.citations for claim in claims):
+                snapshot, claims = evidence, accepted
+            else:
+                warnings.append("The latest synthesis produced no verified claims. The earlier analysis is shown.")
+            validation_failed = bool(feedback and not claims)
+            trace.task("synthesis", "synthesis", "failed" if validation_failed else "completed",
+                       error_code="validation_failure" if validation_failed else None,
+                       duration_ms=round((monotonic() - begin) * 1000))
             for request in draft.further_research:
                 if request.scope_id not in available:
                     continue
@@ -358,10 +456,49 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
                         continue
                     queries[request.scope_id] = query
                 proposed.append(request.scope_id)
-            publish(ToolActivity(id=activity_id, tool="synthesize_research", status="ok", at=ctx.now(),
-                                 duration_ms=round((monotonic() - begin) * 1000),
+                reasons[request.scope_id] = request.reason
+            publish(ToolActivity(id=activity_id, tool="synthesize_research",
+                                 status="error" if validation_failed else "warning" if feedback else "ok",
+                                 at=ctx.now(), duration_ms=round((monotonic() - begin) * 1000),
                                  source_ids=list(dict.fromkeys(key for claim in claims for key in claim.citations))))
-        return synthesis_update(list(dict.fromkeys([*missing, *proposed])), queries)
+        gaps = assessment
+        if gaps is None:
+            gaps = ([gap.model_dump(mode="json") for gap in draft.evidence_gaps] if draft is not None else
+                    state.get("synthesis_state", {}).get("evidence_gaps", []))
+        if gaps:
+            # Existing scoped searches and the service-owned public catalog are both available
+            # to the Supervisor, even when Synthesis supplied no legacy scope IDs.
+            used_queries = {
+                topic.casefold() for task in state["tasks"]
+                if (topic := task.get("public_query") or planned[task["id"]].public_query)
+            }
+            for scope, base in available.items():
+                if scope in proposed:
+                    continue
+                if not dynamic:
+                    proposed.append(scope)
+                elif (query := scoped_query(base, base + " official sources")) and query.casefold() not in used_queries:
+                    proposed.append(scope)
+                    queries[scope] = query
+                    used_queries.add(query.casefold())
+            used_topics = {
+                query_signature(topic)
+                for task in state["tasks"]
+                if (topic := task.get("public_query") or planned[task["id"]].public_query)
+            }
+            for scope in gap_options:
+                job = planned[scope]
+                if job.public_query:
+                    signature = query_signature(job.public_query)
+                    if signature in used_topics:
+                        continue
+                    used_topics.add(signature)
+                if (origin := retry_origins.get(scope)) and grouped.get(origin) and all(
+                    not ctx.evidence[key].stale for key in grouped[origin]
+                ):
+                    continue
+                proposed.append(scope)
+        return synthesis_update(list(dict.fromkeys([*missing, *proposed])), queries, reasons, gaps)
 
     def finalize(state: State) -> dict:
         collect(state)
@@ -370,8 +507,12 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
         trace.task("final_output", "final_output", "running")
         if state["followup_stop"] is not None:
             reason = {"round_limit": "research round limit", "deadline": "turn deadline",
-                      "search_budget": "search budget"}[state["followup_stop"]]
-            warnings.append(f"Supplemental research stopped at the {reason}.")
+                      "search_budget": "search budget"}.get(state["followup_stop"])
+            if reason:
+                warnings.append(f"Supplemental research stopped at the {reason}.")
+        for gap in state.get("synthesis_state", {}).get("evidence_gaps", []):
+            prefix = "仍缺少的关键信息" if re.search(r"[\u3400-\u9fff]", ctx.question) else "Material evidence still missing"
+            warnings.append(f"{prefix} · {gap['missing_information']}")
         portfolio_groups = {
             name: [source for key, job in planned.items() if job.name == name for source in grouped.get(key, [])]
             for name in (PORTFOLIO_ANALYSIS, PORTFOLIO_CHART) if name in tools
@@ -407,17 +548,26 @@ async def run_research_turn(graph, run_id: str, ctx: ResearchContext, jobs: list
     async def choose_followups(state: State, candidates: list[Task]) -> list[str]:
         saved = state.get("synthesis_state", {})
         queries = saved.get("followup_queries", {})
+        reasons = saved.get("followup_reasons", {})
         options = [{"id": task.id, "agent": planned[task.id].agent,
-                    "topic": queries.get(task.id) or planned[task.id].public_query}
+                    "topic": queries.get(task.id) or gap_options.get(task.id) or planned[task.id].public_query,
+                    "gap_reason": reasons.get(task.id)}
                    for task in candidates]
+        if not dynamic and not saved.get("evidence_gaps"):
+            return [task.id for task in candidates]
+        trace.task("supervisor", "supervisor", "running", tool="review_evidence_gaps")
         try:
-            async with asyncio.timeout(min(15, state["deadline"] - time() - 3)):
-                return await select_followups(model, ctx.question, options, saved.get("claims", []))
+            async with asyncio.timeout(min(25, state["deadline"] - time() - 3)):
+                selected = await select_followups(model, ctx.question, options, saved.get("claims", []),
+                                                  saved.get("evidence_gaps", []))
         except (OllamaError, TimeoutError, ValidationError):
+            trace.task("supervisor", "supervisor", "failed", error_code="followup_review_failed")
             warnings.append("The local Supervisor could not review supplemental research.")
             return []
+        trace.task("supervisor", "supervisor", "completed")
+        return selected
 
     state = await run_request_plan(graph, run_id, tasks, {}, persistent=persistent, decision=decision,
                                    research=ResearchHooks(synthesize, supplemental, finalize, on_task, on_supplement, run_task,
-                                                          select_followups=choose_followups if dynamic else None))
+                                                          select_followups=choose_followups))
     return ChatResult.model_validate(state["final_result"])

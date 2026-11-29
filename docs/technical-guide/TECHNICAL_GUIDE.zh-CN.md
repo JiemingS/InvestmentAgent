@@ -65,7 +65,7 @@ Ollama 在本机推理。外部请求由 FastAPI 的研究适配器发起。一�
 
 ## 6. Agent Loop、MCP 与配置
 
-默认 [LangGraph 工作流](../../backend/app/agent/workflow.py) 校验 Supervisor 计划并行执行独立 Agent 的数据获取任务。Supervisor 限制工具预算与补研轮次。综合分析和引用在本机生成。保存的聊天可通过 SQLite 检查点恢复，也可等待人工审批。
+默认 [LangGraph 工作流](../../backend/app/agent/workflow.py) 校验 Supervisor 计划并行执行独立 Agent 的数据获取任务。Supervisor 限制工具预算与补研轮次。Synthesis 独立评估关键证据缺口，Supervisor 可选择专门 Agent 或 General 补研。LangGraph 合并新证据后重新综合，最终回答保留有效引用和未解决的缺口。保存的聊天可通过 SQLite 检查点恢复，也可等待人工审批。
 
 项目统一使用 LangGraph。全局 Agent status 面板分别展示聊天请求和后台任务。历史聊天仍可查看，已保存的 LangGraph 请求可从检查点恢复。
 
@@ -102,6 +102,12 @@ uv --directory backend run --locked pytest
 npm.cmd --prefix frontend run typecheck
 npm.cmd --prefix frontend run build
 npm.cmd --prefix frontend test
+```
+
+使用本机 Ollama 和联网环境运行证据缺口验收。脚本使用临时账本，检查 Supervisor 与 General 的流式调用轨迹、新证据是否进入综合，以及最终引用。
+
+```powershell
+uv --directory backend run --locked python -m validation.evidence_gap_smoke
 ```
 
 运行前端检查前先安装锁定依赖（`npm.cmd --prefix frontend ci`）。浏览器测试可用 `CHROME_PATH` 指定 Chrome 的可执行文件。测试通过后，若需验证外部集成，可用临时数据库启动应用，分别试无工具常识、公开新闻和本地账本加公开新闻三类问题，并查看工具活动和引用来源。

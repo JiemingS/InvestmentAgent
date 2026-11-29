@@ -73,15 +73,17 @@ async def economic_report(ctx: ResearchContext, topic: str | None, intent: str) 
                 readings = []
         if stale and readings:
             warnings.append("The official series could not be refreshed. Showing the last cached readings.")
+        actual_sources = []
         for reading in readings:
             previous = (f"{reading.previous} {reading.unit} ({reading.previous_period})"
                         if reading.previous is not None else "unavailable")
-            sources.append(ctx.add(
+            actual_sources.append(ctx.add(
                 "calendar", reading.label,
                 f"{reading.label} · Actual {reading.actual} {reading.unit} ({reading.period}); "
                 f"Previous {previous}; Forecast unavailable from this official series.",
                 url=reading.source, retrieved_at=reading.checked_at, stale=stale,
             ))
+        sources = actual_sources + sources
         if not readings:
             warnings.append("Official actual, previous and forecast values are unavailable on this route.")
     elif intent == "next" and events and ctx.polymarket:

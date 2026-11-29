@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import { Fragment, lazy, Suspense, useEffect, useRef, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
 import { quoteTime } from './format'
 import { request } from './api'
 import type { PortfolioHistory } from './api'
@@ -22,6 +22,7 @@ type Activity = {
 type Source = {
   id: string
   kind: 'portfolio' | 'market' | 'calendar' | 'news' | 'clock'
+  text?: string
   title: string
   url: string | null
   observed_at: string | null
@@ -39,12 +40,12 @@ type Answer = {
   status: 'complete' | 'partial' | 'unavailable'
   mode: 'direct' | 'tool' | 'hybrid' | null
   direct_answer: string | null
+  paragraphs?: { heading: string | null; text: string; citations: string[] }[]
   sections: { title: string; items: { text: string; citations: string[] }[] }[]
   sources: Source[]
   warnings: string[]
   portfolio_chart?: PortfolioHistory | null
   workflow?: WorkflowStatus | null
-  synthesis_input?: { id: string; title: string; data: string; excerpt_origin: string | null; untrusted_excerpt: string }[]
 }
 
 type StreamEvent =
@@ -88,6 +89,7 @@ const toolLabels: Record<string, string> = {
   research_news: 'News research',
   get_prediction_markets: 'Prediction markets',
   verify_public_sources: 'Supplemental public search',
+  review_evidence_gaps: 'Review evidence gaps',
   synthesize_research: 'Research synthesis',
   unknown_tool: 'Unrecognized tool',
 }
@@ -140,25 +142,59 @@ async function receive(
   }
 }
 
+function AnalysisParagraph({ text, references }: { text: string; references: ReactNode }) {
+  const lines = text.trim().split(/\r?\n/)
+  if (lines.every(line => line.startsWith('- '))) {
+    return <ul className="research-copy">{lines.map((line, index) => <li key={index}>
+      {line.slice(2)} {index === lines.length - 1 && references}
+    </li>)}</ul>
+  }
+
+  if (lines.length >= 3 && lines.every(line => line.startsWith('|') && line.endsWith('|'))) {
+    const [head, separator, ...rows] = lines.map(line => line.slice(1, -1).split('|').map(cell => cell.trim()))
+    if (separator.every(cell => /^:?-{3,}:?$/.test(cell)) &&
+        [separator, ...rows].every(row => row.length === head.length)) {
+      return <div className="agent-analysis-table">
+        <table>
+          <thead><tr>{head.map((cell, index) => <th key={index} scope="col">{cell}</th>)}</tr></thead>
+          <tbody>{rows.map((row, index) => <tr key={index}>
+            {row.map((cell, column) => <td key={column}>{cell}</td>)}
+          </tr>)}</tbody>
+        </table>
+        {references}
+      </div>
+    }
+  }
+
+  return <p className="agent-direct research-copy">{text} {references}</p>
+}
+
 function AnswerView({ turn, answer, question }: { turn: string; answer: Answer; question: string }) {
   const chinese = /[\u3400-\u9fff]/.test(question)
   const chart = answer.portfolio_chart
   const showChart = chart?.points.some(point => point.market_value !== null)
+  function citations(ids: string[]) {
+    return ids.map(id => <a key={id} className="citation"
+      href={'#agent-source-' + turn + '-' + id} aria-label={(chinese ? '来源 ' : 'Source ') + id}>[{id}]</a>)
+  }
   return <>
     <p className="muted">
       {chinese && answer.model === 'deterministic' ? '本地计算' : answer.model} · {quoteTime(answer.completed_at)}
       {answer.status === 'partial' ? (chinese ? ' · 部分数据可用' : ' · Partial evidence') :
         answer.status === 'unavailable' ? (chinese ? ' · 暂无可用数据' : ' · Evidence unavailable') : ''}
     </p>
+    {answer.paragraphs?.map((paragraph, index) => <Fragment key={index}>
+      {paragraph.heading && <h3>{paragraph.heading}</h3>}
+      <AnalysisParagraph text={paragraph.text} references={citations(paragraph.citations)} />
+    </Fragment>)}
     {answer.sections.map(section => <section className="agent-answer-section" key={section.title}>
       <h3>{section.title}</h3>
       <ul>{section.items.map((item, index) => <li key={index}>
-        {item.text} {item.citations.map(id => <a key={id} className="citation"
-          href={'#agent-source-' + turn + '-' + id} aria-label={'Source ' + id}>[{id}]</a>)}
+        {item.text} {citations(item.citations)}
       </li>)}</ul>
     </section>)}
     {answer.direct_answer && <p className="agent-direct research-copy">{answer.direct_answer}</p>}
-    {!answer.sections.length && !answer.direct_answer && <p className="research-copy">No source-backed answer is available for this request.</p>}
+    {!answer.paragraphs?.length && !answer.sections.length && !answer.direct_answer && <p className="research-copy">No source-backed answer is available for this request.</p>}
     {chart && showChart && <section className="agent-answer-section">
       <h3>{chinese ? '历史市值曲线' : 'Historical portfolio market value'}</h3>
       <div className="chart-frame">
@@ -183,6 +219,10 @@ function AnswerView({ turn, answer, question }: { turn: string; answer: Answer; 
           {chinese ? '更新' : source.kind === 'calendar' ? 'Verified' : 'Retrieved'} {quoteTime(source.retrieved_at)}
           {source.fetched_at && <> · Page fetched {quoteTime(source.fetched_at)}</>}
         </p>
+        {source.text && source.kind !== 'news' && <details>
+          <summary>{chinese ? '查看证据' : 'View evidence'}</summary>
+          <p className="research-copy">{source.text}</p>
+        </details>}
         {source.fetch_error && <p className="muted">{source.fetch_error}</p>}
         {source.excerpt && <details><summary>{source.fetched_at ? 'Public page excerpt' : 'Exa search excerpt'}</summary>
           {source.fetched_url && source.fetched_url !== source.url &&
@@ -191,14 +231,6 @@ function AnswerView({ turn, answer, question }: { turn: string; answer: Answer; 
         </details>}
       </li>)}</ul>
     </section>}
-    {!!answer.synthesis_input?.length && <details className="agent-answer-section">
-      <summary>Evidence supplied to synthesis</summary>
-      <ul>{answer.synthesis_input.map(item => <li key={item.id}>
-        <strong>[{item.id}] {item.title}</strong>
-        <p>{item.data}</p>
-        {item.untrusted_excerpt && <p className="research-copy">{item.excerpt_origin}: {item.untrusted_excerpt}</p>}
-      </li>)}</ul>
-    </details>}
   </>
 }
 

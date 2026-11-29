@@ -61,6 +61,10 @@ class AnswerItem(BaseModel):
     citations: list[EvidenceID] = Field(default_factory=list)
 
 
+class AnswerParagraph(AnswerItem):
+    heading: str | None = None
+
+
 class AnswerSection(BaseModel):
     title: str
     items: list[AnswerItem]
@@ -73,6 +77,7 @@ class ChatResult(BaseModel):
     status: Literal["complete", "partial", "unavailable"]
     mode: Literal["direct", "tool", "hybrid"] | None = None
     direct_answer: str | None = None
+    paragraphs: list[AnswerParagraph] = Field(default_factory=list)
     sections: list[AnswerSection]
     sources: list[Evidence]
     activity: list[ToolActivity]

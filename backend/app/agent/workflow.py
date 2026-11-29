@@ -213,7 +213,10 @@ async def review_research(state: State, runtime: Runtime[Context]) -> dict:
     existing = {task["id"] for task in state["tasks"]}
     candidates = [hooks.followups[key] for key in dict.fromkeys(state["proposed_followups"])
                   if key in hooks.followups and hooks.followups[key].id not in existing]
-    stop = None
+    gaps = state.get("synthesis_state", {}).get("evidence_gaps", [])
+    stop = "no_reliable_evidence" if gaps else None
+    if gaps and state["research_round"] >= state["max_research_rounds"]:
+        return {"followup_accepted": [], "followup_stop": "round_limit"}
     if candidates:
         if state["research_round"] >= state["max_research_rounds"] or len(state["tasks"]) >= 12:
             stop = "round_limit"
@@ -221,11 +224,15 @@ async def review_research(state: State, runtime: Runtime[Context]) -> dict:
             stop = "deadline"
         else:
             if hooks.select_followups:
+                candidates = [task for task in candidates
+                              if task.search_calls * task.attempts <= state["searches_remaining"]]
+                if not candidates:
+                    return {"followup_accepted": [], "followup_stop": "search_budget"}
                 selected = set(await hooks.select_followups(
                     {**state, "deadline": runtime.context.get("deadline", state["deadline"])}, candidates))
                 candidates = [task for task in candidates if task.id in selected]
                 if not candidates:
-                    return {"followup_accepted": [], "followup_stop": None}
+                    return {"followup_accepted": [], "followup_stop": stop}
             admitted: list[Task] = []
             searches = state["searches_remaining"]
             capacity = min(state["parallelism"], 12 - len(state["tasks"]))
