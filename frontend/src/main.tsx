@@ -37,7 +37,7 @@ function App() {
     portfolio: LoadedPortfolio
     values: Map<string, Valuation>
   }>()
-  const [chartRange, setChartRange] = useState(90)
+  const [chartRange, setChartRange] = useState<import('./MarketPanels').ChartRange>('3')
   const [trade, setTrade] = useState(emptyTrade)
   const [editing, setEditing] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)

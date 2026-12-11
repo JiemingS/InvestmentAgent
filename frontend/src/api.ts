@@ -53,7 +53,7 @@ export type MarketHistory = {
 }
 
 export type PortfolioHistory = {
-  points: { date: string; market_value: string | null }[]
+  points: { date: string; market_value: string | null; remaining_cost_basis?: string | null }[]
   warnings: string[]
 }
 

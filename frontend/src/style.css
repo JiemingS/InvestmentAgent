@@ -127,10 +127,17 @@ tbody tr:last-child > * { border-bottom: 0; }
 .chart { height: 265px; width: 100%; }
 .candles { height: 330px; }
 .chart-frame { position: relative; min-height: 265px; }
+.portfolio-chart-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 4px 12px; font-size: 12px; }
+.portfolio-chart-legend label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.portfolio-chart-legend input { width: 13px; height: 13px; margin: 0; accent-color: var(--color-primary); }
+.portfolio-legend-line { width: 14px; border-top: 2px solid var(--color-primary); }
+.portfolio-legend-line.cost { border-top: 2px dashed var(--color-chart-series-secondary); }
 .chart-placeholder { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; }
 .chart-content[data-ready="false"] { visibility: hidden; opacity: 0; }
 @media (prefers-reduced-motion: no-preference) {
   .chart-content[data-ready="true"] { transition: opacity 160ms ease-out; }
+  .chart-enter { animation: chart-enter 160ms ease-out; }
+  @keyframes chart-enter { from { opacity: 0; } to { opacity: 1; } }
 }
 #root {
   --nav-collapsed-width: 61px;

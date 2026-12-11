@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import * as echarts from 'echarts/core'
 import { PieChart } from 'echarts/charts'
 import { TooltipComponent } from 'echarts/components'
@@ -30,13 +30,14 @@ function initChart(host: HTMLDivElement) {
   return { chart, dispose: () => { observer.disconnect(); chart.dispose() } }
 }
 
-function PortfolioCharts({ history, positions, failed, valuationLoading, valuationUnavailable }: {
-  history: PortfolioHistory | null; positions: Position[]; failed: boolean
+function PortfolioCharts({ history, range, positions, failed, valuationLoading, valuationUnavailable }: {
+  history: PortfolioHistory | null; range: ChartRange; positions: Position[]; failed: boolean
   valuationLoading: boolean; valuationUnavailable: boolean
 }) {
   const allocationHost = useRef<HTMLDivElement>(null)
   const allocationChart = useRef<ReturnType<typeof echarts.init>>(null)
-  const showHistory = Boolean(history?.points.some(point => point.market_value !== null))
+  const showHistory = Boolean(history?.points.some(point =>
+    point.market_value !== null || point.remaining_cost_basis != null))
   const hasAllocation = positions.length > 0 && positions.every(position => position.market_value !== null)
 
   useLayoutEffect(() => {
@@ -63,7 +64,7 @@ function PortfolioCharts({ history, positions, failed, valuationLoading, valuati
     <section className="panel">
       <h2>Portfolio market value</h2>
       <div className="chart-frame" aria-busy={!history && !failed}>
-        {showHistory && history && <PortfolioValueChart history={history} />}
+        <PortfolioValueChart history={showHistory ? history : null} transitionKey={range} />
         {!showHistory && <p className="chart-placeholder muted">{failed ? 'Portfolio history unavailable.' :
           history ? 'No historical prices for the selected period.' : 'Loading portfolio history…'}</p>}
       </div>
@@ -84,6 +85,58 @@ function PortfolioCharts({ history, positions, failed, valuationLoading, valuati
 
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 
+const ranges = [
+  ['week', '1 week'], ['1', '1 month'], ['3', '3 months'],
+  ['6', '6 months'], ['12', '1 year'], ['all', 'ALL'],
+] as const
+export type ChartRange = typeof ranges[number][0]
+
+function rangeStart(range: ChartRange, end: string, firstTrade: string | undefined) {
+  if (range === 'week') return daysAgo(7)
+  const date = new Date(`${range === 'all' ? firstTrade ?? end : end}T00:00:00Z`)
+  if (range === 'all') {
+    date.setUTCDate(date.getUTCDate() - 1)
+  } else {
+    const day = date.getUTCDate()
+    date.setUTCDate(1)
+    date.setUTCMonth(date.getUTCMonth() - Number(range))
+    const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate()
+    date.setUTCDate(Math.min(day, lastDay))
+  }
+  return date.toISOString().slice(0, 10)
+}
+
+type RangeScope = Record<ChartRange, string>
+type RangeResult<T> = { data?: T; error?: string }
+
+function usePrefetchedRanges<T>(scope: object, range: ChartRange, enabled: boolean,
+  load: (range: ChartRange, signal: AbortSignal) => Promise<T>) {
+  const [cache, setCache] = useState<{ scope: object; results: Partial<Record<ChartRange, RangeResult<T>>> }>()
+  const save = (target: object, key: ChartRange, result: RangeResult<T>) => {
+    setCache(previous => ({
+      scope: target, results: { ...(previous?.scope === target ? previous.results : {}), [key]: result },
+    }))
+  }
+  const preload = useEffectEvent((controller: AbortController) => {
+    const order = [range, ...ranges.map(([key]) => key).filter(key => key !== range)]
+    for (const key of order) {
+      load(key, controller.signal).then(data => {
+        if (!controller.signal.aborted) save(scope, key, { data })
+      }).catch(error => {
+        if (!controller.signal.aborted) save(scope, key, { error: error.message })
+      })
+    }
+  })
+  useEffect(() => {
+    if (!enabled) return
+    const controller = new AbortController()
+    preload(controller)
+    return () => controller.abort()
+  }, [scope, enabled])
+
+  return cache?.scope === scope ? cache.results[range] : undefined
+}
+
 export default function MarketPanels({
   account, trades, positions, valuationLoading, valuationUnavailable, onRefresh, range, onRangeChange,
 }: {
@@ -93,81 +146,66 @@ export default function MarketPanels({
   valuationLoading: boolean
   valuationUnavailable: boolean
   onRefresh: () => Promise<void>
-  range: number
-  onRangeChange: (range: number) => void
+  range: ChartRange
+  onRangeChange: (range: ChartRange) => void
 }) {
   const symbols = useMemo(() => [...new Set(trades.map(trade => trade.symbol))].sort(), [trades])
   const [selection, setSelection] = useState('')
   const symbol = symbols.includes(selection) ? selection : symbols[0]
-  const start = daysAgo(range)
   const end = daysAgo()
-  const historyRequest = useMemo(() => ({ start, end, account }), [start, end, account, trades])
-  const marketRequest = useMemo(() => ({ symbol, start, end }), [symbol, start, end])
-  const [historyResult, setHistoryResult] = useState<{
-    request: typeof historyRequest; data?: PortfolioHistory; error?: string
-  }>()
-  const [marketResult, setMarketResult] = useState<{
-    request: typeof marketRequest; data?: MarketHistory; error?: string
-  }>()
-  const [refreshingRequest, setRefreshingRequest] = useState<typeof marketRequest>()
+  const firstTrade = trades.reduce<string | undefined>((first, trade) =>
+    trade.trade_date <= end && (!first || trade.trade_date < first) ? trade.trade_date : first, undefined)
+  const starts = useMemo(() => Object.fromEntries(ranges.map(([key]) =>
+    [key, rangeStart(key, end, firstTrade)])) as RangeScope, [end, firstTrade])
+  const start = starts[range]
+  const historyScope = useMemo(() => ({ starts, account, trades }), [starts, account, trades])
+  const [marketRevision, setMarketRevision] = useState(0)
+  const marketScope = useMemo(() => ({ starts, symbol, marketRevision }), [starts, symbol, marketRevision])
+  const [refreshing, setRefreshing] = useState(false)
+  const [refreshError, setRefreshError] = useState<string>()
   const forceController = useRef<AbortController>(null)
-  const history = historyResult?.request === historyRequest ? historyResult.data ?? null : null
-  const historyError = historyResult?.request === historyRequest ? historyResult.error : undefined
-  const currentMarket = marketResult?.request === marketRequest ? marketResult : undefined
+  const historyResult = usePrefetchedRanges(historyScope, range, true, async (key, signal) => {
+    const start = starts[key]
+    const data = await loadHistory(start, end, signal, account)
+    // A weekend or holiday before the first trade has no market session, but the portfolio starts at zero.
+    if (key === 'all' && firstTrade && data.points[0]?.date !== start) {
+      return { ...data, points: [{ date: start, market_value: '0', remaining_cost_basis: '0' }, ...data.points] }
+    }
+    return data
+  })
+  const currentMarket = usePrefetchedRanges(marketScope, range, Boolean(symbol),
+    (key, signal) => loadMarket(symbol, starts[key], end, signal))
+  const history = historyResult?.data ?? null
+  const historyError = historyResult?.error
   const market = currentMarket?.data
-  const renderedMarket = marketResult?.data
-  const marketError = currentMarket?.error
-  const refreshing = refreshingRequest === marketRequest
+  const marketError = refreshError ?? currentMarket?.error
   const markers = useMemo(() => trades.filter(
     trade => trade.symbol === symbol && trade.trade_date >= start && trade.trade_date <= end,
   ), [trades, symbol, start, end])
 
-  useEffect(() => {
-    const controller = new AbortController()
-    const { start, end, account } = historyRequest
-    loadHistory(start, end, controller.signal, account).then(data => {
-      if (!controller.signal.aborted) setHistoryResult({ request: historyRequest, data })
-    }).catch(error => {
-      if (!controller.signal.aborted) setHistoryResult({ request: historyRequest, error: error.message })
-    })
-    return () => controller.abort()
-  }, [historyRequest])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    const { symbol, start, end } = marketRequest
-    if (symbol) loadMarket(symbol, start, end, controller.signal).then(data => {
-      if (!controller.signal.aborted) setMarketResult({ request: marketRequest, data })
-    }).catch(error => {
-      if (!controller.signal.aborted) setMarketResult({ request: marketRequest, error: error.message })
-    })
-    return () => {
-      controller.abort()
-      forceController.current?.abort()
-      forceController.current = null
-    }
-  }, [marketRequest])
+  useEffect(() => () => {
+    forceController.current?.abort()
+    forceController.current = null
+  }, [])
 
   async function forceRefresh() {
     if (!symbol) return
     const controller = new AbortController()
     forceController.current = controller
-    setRefreshingRequest(marketRequest)
+    setRefreshing(true)
+    setRefreshError(undefined)
     try {
-      const data = await loadMarket(symbol, start, end, controller.signal, true)
+      await loadMarket(symbol, start, end, controller.signal, true)
       if (!controller.signal.aborted) {
-        setMarketResult({ request: marketRequest, data })
+        setMarketRevision(revision => revision + 1)
         await onRefresh()
       }
     } catch (error) {
-      if (!controller.signal.aborted) {
-        setMarketResult({ request: marketRequest, data: market,
-          error: error instanceof Error ? error.message : String(error) })
-      }
+      if (!controller.signal.aborted) setRefreshError(error instanceof Error ? error.message : String(error))
     } finally {
       if (forceController.current === controller) {
         forceController.current = null
-        setRefreshingRequest(undefined)
+        setRefreshing(false)
       }
     }
   }
@@ -175,18 +213,24 @@ export default function MarketPanels({
   return <section className="market-section" aria-label="Market charts">
     <div className="section-bar">
       <h2>Market charts</h2>
-      <label>Range<select value={range} disabled={refreshing} onChange={event => onRangeChange(Number(event.target.value))}>
-        <option value={30}>1 month</option><option value={90}>3 months</option><option value={365}>1 year</option>
+      <label>Range<select value={range} disabled={refreshing} onChange={event => {
+        const selected = ranges.find(([value]) => value === event.target.value)
+        if (selected) {
+          setRefreshError(undefined)
+          onRangeChange(selected[0])
+        }
+      }}>
+        {ranges.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select></label>
     </div>
     {historyError && <p className="feedback error" role="alert">{historyError}</p>}
-    <PortfolioCharts history={history} positions={positions} failed={Boolean(historyError)}
+    <PortfolioCharts history={history} range={range} positions={positions} failed={Boolean(historyError)}
       valuationLoading={valuationLoading} valuationUnavailable={valuationUnavailable} />
     {symbol && <section className="panel">
       <div className="section-bar">
         <h2>Daily prices</h2>
         <div className="chart-controls">
-          <label>Symbol<select value={symbol} disabled={refreshing} onChange={event => setSelection(event.target.value)}>
+          <label>Symbol<select value={symbol} disabled={refreshing} onChange={event => { setRefreshError(undefined); setSelection(event.target.value) }}>
             {symbols.map(item => <option key={item}>{item}</option>)}
           </select></label>
           <button className="secondary" type="button" disabled={refreshing || !currentMarket} onClick={() => void forceRefresh()}>
@@ -201,10 +245,9 @@ export default function MarketPanels({
         {market.bars.at(-1)?.is_final ? 'Daily close' : 'Partial daily bar'} · {quoteTime(market.as_of)}
       </p>}
       <div className="chart-frame candles" aria-busy={!currentMarket || refreshing}>
-        {renderedMarket && renderedMarket.bars.length > 0 && <div className="chart-content"
-          data-ready={Boolean(market?.bars.length)} aria-hidden={!market?.bars.length}>
+        {market && market.bars.length > 0 && <div key={range} className="chart-content chart-enter">
           <Suspense fallback={<p className="chart-placeholder muted">Loading price chart…</p>}>
-            <Candles history={renderedMarket} trades={markers} />
+            <Candles history={market} trades={markers} />
           </Suspense>
         </div>}
         {!market?.bars.length && <p className="chart-placeholder muted">

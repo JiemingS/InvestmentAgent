@@ -87,6 +87,7 @@ class PortfolioValuation(BaseModel):
 class PortfolioPoint(BaseModel):
     date: date
     market_value: FixedDecimal | None
+    remaining_cost_basis: FixedDecimal | None = None
 
 
 class PortfolioPeriod(BaseModel):

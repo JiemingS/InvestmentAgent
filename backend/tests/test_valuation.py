@@ -37,6 +37,9 @@ def test_split_sale_and_historical_portfolio_value_use_each_days_holdings(tmp_pa
         assert response.status_code == 200
         points = response.json()["points"]
         assert [Decimal(point["market_value"]) for point in points] == [200, 204, 180, 186]
+        assert [Decimal(point["remaining_cost_basis"]) for point in points] == [
+            202, 202, Decimal("151.5"), Decimal("151.5")
+        ]
         from_after_buy = client.get("/api/portfolio/history?start=2024-01-04&end=2024-01-05")
         assert from_after_buy.json()["points"] == points[2:]
 
@@ -91,3 +94,4 @@ def test_missing_quote_leaves_historical_gap_and_does_not_sum_partial_portfolio(
         assert result["summary"]["is_stale"]
         points = client.get("/api/portfolio/history?start=2024-01-02&end=2024-01-03").json()["points"]
         assert len(points) == 2 and all(point["market_value"] is None for point in points)
+        assert [Decimal(point["remaining_cost_basis"]) for point in points] == [204, 204]

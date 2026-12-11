@@ -107,6 +107,7 @@ def portfolio_history(
             opening_cash = (ledger.buy_cash, ledger.sell_cash)
         with localcontext() as context:
             context.prec = 64
+            basis = sum((holding.basis for holding in ledger.holdings.values()), Decimal(0))
             value = Decimal(0)
             for symbol, holding in ledger.holdings.items():
                 if holding.shares == 0:
@@ -118,7 +119,7 @@ def portfolio_history(
                 value += holding.value_at(bar.close)
                 if latest_quote_update is None or bar.updated_at > latest_quote_update:
                     latest_quote_update = bar.updated_at
-        points.append(PortfolioPoint(date=session.date, market_value=value))
+        points.append(PortfolioPoint(date=session.date, market_value=value, remaining_cost_basis=basis))
 
     period = None
     if len(points) >= 2 and points[0].market_value is not None and points[-1].market_value is not None:
