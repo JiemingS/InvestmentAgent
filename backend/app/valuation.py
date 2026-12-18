@@ -73,6 +73,9 @@ def value_portfolio(trades: list[Transaction], market: MarketDataService) -> Por
         if all(position.market_value is not None for position in positions):
             summary.market_value = sum((position.market_value for position in positions), Decimal(0))
             summary.unrealized_pnl = summary.market_value - summary.remaining_cost_basis
+            summary.total_pnl = summary.market_value - ledger.net_cash
+            if ledger.buy_cash > 0:
+                summary.total_return = summary.total_pnl / ledger.buy_cash
             summary.quote_as_of = min((position.quote_as_of for position in positions), default=None)
     return PortfolioValuation(summary=summary, positions=positions)
 

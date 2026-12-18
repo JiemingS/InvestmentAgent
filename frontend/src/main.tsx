@@ -223,6 +223,9 @@ function App() {
         <div><span>Net cash contributed</span><strong>{totals ? money(totals.net_cash_contributed) : '—'}</strong></div>
         <div><span>Remaining cost basis</span><strong>{totals ? money(totals.remaining_cost_basis) : '—'}</strong></div>
         <div><span>Realized P&amp;L</span><strong>{totals ? money(totals.realized_pnl) : '—'}</strong></div>
+        <div><span>Reinvested dividends</span><strong>{money(totals?.reinvested_dividends ?? null)}</strong></div>
+        <div><span>Total P&amp;L</span><strong>{money(totals?.total_pnl ?? null)}</strong></div>
+        <div><span>Total return on buy cash</span><strong>{totals?.total_return != null ? (Number(totals.total_return) * 100).toFixed(2) + '%' : '—'}</strong></div>
       </section>
       {totals?.quote_as_of && <p className="quote-note">
         Yahoo Finance · {totals.is_stale ? 'Stale cache · ' : ''}
@@ -257,7 +260,7 @@ function App() {
                   value={symbol} options={savedSymbols} placeholder="VOO" maxLength={10} required
                   onChange={symbol => setTrade(draft => ({ ...draft, symbol: symbol.toUpperCase() }))} />
                 <label>Side<select value={trade.side} onChange={event => setTrade({ ...trade, side: event.target.value as TradeInput['side'] })}>
-                  <option value="BUY">Buy</option><option value="SELL">Sell</option>
+                  <option value="BUY">Buy</option><option value="SELL">Sell</option><option value="DRIP">DRIP (Dividend reinvestment)</option>
                 </select></label>
                 <div className="full">
                   <SavedValueField label="Investment account" optionsLabel="Saved accounts"

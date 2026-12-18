@@ -59,6 +59,38 @@ MIGRATIONS = (
         """,
     ),
     ("ALTER TABLE transactions ADD COLUMN account TEXT",),
+    (
+        "ALTER TABLE transactions RENAME TO transactions_old",
+        """
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL', 'DRIP')),
+            trade_date TEXT NOT NULL,
+            quantity TEXT NOT NULL,
+            unit_price TEXT NOT NULL,
+            fees TEXT NOT NULL,
+            currency TEXT NOT NULL CHECK (currency = 'USD'),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            account TEXT
+        )
+        """,
+        "INSERT INTO transactions SELECT * FROM transactions_old",
+        """
+        INSERT INTO sqlite_sequence(name, seq)
+        SELECT 'transactions', seq FROM sqlite_sequence
+        WHERE name = 'transactions_old'
+          AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'transactions')
+        """,
+        """
+        UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE(
+            (SELECT seq FROM sqlite_sequence WHERE name = 'transactions_old'), 0))
+        WHERE name = 'transactions'
+        """,
+        "DROP TABLE transactions_old",
+        "CREATE INDEX transactions_ledger_order ON transactions(trade_date, id)",
+    ),
 )
 
 

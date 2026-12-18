@@ -217,10 +217,11 @@ async def transactions(ctx: ToolContext, args: TransactionArgs) -> ToolResult:
     if not rows:
         return ToolResult([ctx.add("portfolio", "Local transaction history", "No matching transactions in the local ledger.")])
     buys = sum(row.side == "BUY" for row in rows)
+    drips = sum(row.side == "DRIP" for row in rows)
     overview = ctx.add(
         "portfolio", "Local transaction history",
         f"Recorded history from {rows[0].trade_date} through {rows[-1].trade_date}: "
-        f"{len(rows)} transactions ({buys} buys, {len(rows) - buys} sells). "
+        f"{len(rows)} transactions ({buys} buys, {len(rows) - buys - drips} sells, {drips} DRIPs). "
         f"First recorded trade: {rows[0].side} {rows[0].symbol}. "
         f"Latest recorded trade: {rows[-1].side} {rows[-1].symbol}.",
     )

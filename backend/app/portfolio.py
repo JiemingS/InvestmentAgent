@@ -48,7 +48,7 @@ class PortfolioLedger:
     def __init__(self):
         self.holdings: dict[str, Holding] = {}
         self.net_cash = self.realized_pnl = ZERO
-        self.buy_cash = self.sell_cash = ZERO
+        self.buy_cash = self.sell_cash = self.reinvested_dividends = ZERO
 
     def apply(self, event: Transaction | Split) -> None:
         holding = self.holdings.setdefault(event.symbol, Holding())
@@ -60,12 +60,15 @@ class PortfolioLedger:
 
             quantity = Fraction(event.quantity)
             gross = event.quantity * event.unit_price
-            if event.side == Side.BUY:
+            if event.side in (Side.BUY, Side.DRIP):
                 cost = gross + event.fees
                 holding.shares += quantity
                 holding.basis += cost
-                self.net_cash += cost
-                self.buy_cash += cost
+                if event.side == Side.BUY:
+                    self.net_cash += cost
+                    self.buy_cash += cost
+                else:
+                    self.reinvested_dividends += cost
                 return
 
             if quantity > holding.shares:
@@ -94,6 +97,8 @@ class PortfolioLedger:
             ]
             summary = PortfolioSummary(
                 net_cash_contributed=self.net_cash,
+                total_buy_cash=self.buy_cash,
+                reinvested_dividends=self.reinvested_dividends,
                 remaining_cost_basis=sum((item.remaining_cost_basis for item in positions), ZERO),
                 realized_pnl=self.realized_pnl,
             )

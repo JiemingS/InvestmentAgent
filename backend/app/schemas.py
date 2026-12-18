@@ -20,6 +20,7 @@ Symbol = Annotated[
 class Side(StrEnum):
     BUY = "BUY"
     SELL = "SELL"
+    DRIP = "DRIP"
 
 
 class TransactionInput(BaseModel):
@@ -69,6 +70,10 @@ class PortfolioSummary(BaseModel):
     currency: Literal["USD"] = "USD"
     cost_basis_method: Literal["weighted_average"] = "weighted_average"
     net_cash_contributed: FixedDecimal
+    total_buy_cash: FixedDecimal = Decimal(0)
+    reinvested_dividends: FixedDecimal = Decimal(0)
+    total_pnl: FixedDecimal | None = None
+    total_return: FixedDecimal | None = None
     remaining_cost_basis: FixedDecimal
     realized_pnl: FixedDecimal
     market_value: FixedDecimal | None = None

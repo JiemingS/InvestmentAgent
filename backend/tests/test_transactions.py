@@ -24,7 +24,7 @@ def test_migration_and_crud_persist_across_restarts(tmp_path):
         assert original["account"] == "Roth IRA"
         assert original["quantity"] == "0.12345678"
     with sqlite3.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert connection.execute("SELECT typeof(quantity) FROM transactions").fetchone()[0] == "text"
     with TestClient(create_app(database)) as second:
         assert second.get("/api/transactions").json() == [original]
@@ -64,7 +64,7 @@ def test_upgrade_existing_version_one_database(tmp_path, monkeypatch):
         assert preserved["quantity"] == "0.125"
         assert preserved["account"] is None
     with db.connect(database) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert connection.execute("SELECT count(*) FROM market_prices").fetchone()[0] == 0
 
 

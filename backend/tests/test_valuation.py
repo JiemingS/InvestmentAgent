@@ -95,3 +95,29 @@ def test_missing_quote_leaves_historical_gap_and_does_not_sum_partial_portfolio(
         points = client.get("/api/portfolio/history?start=2024-01-02&end=2024-01-03").json()["points"]
         assert len(points) == 2 and all(point["market_value"] is None for point in points)
         assert [Decimal(point["remaining_cost_basis"]) for point in points] == [204, 204]
+
+def test_drip_counts_as_return_without_external_cash(tmp_path):
+    provider = Provider()
+    provider.closes = {
+        ("VOO", day("2024-01-02")): "100",
+        ("VOO", day("2024-01-03")): "100",
+    }
+    app = create_app(tmp_path / "portfolio.sqlite3", provider)
+    app.state.market.clock = lambda: utc("2024-01-03T23:00:00+00:00")
+    with TestClient(app) as client:
+        record(client, quantity="10", fees="0")
+        drip = record(client, side="DRIP", trade_date="2024-01-03", quantity="0.5", fees="0")
+        summary = client.get("/api/portfolio/valuation").json()["summary"]
+        assert Decimal(summary["net_cash_contributed"]) == 1000
+        assert Decimal(summary["remaining_cost_basis"]) == 1050
+        assert Decimal(summary["reinvested_dividends"]) == 50
+        assert Decimal(summary["total_pnl"]) == 50
+        assert Decimal(summary["total_return"]) == Decimal("0.05")
+        period = client.get("/api/portfolio/history?start=2024-01-02&end=2024-01-03").json()["period"]
+        assert Decimal(period["buy_cash"]) == 0
+        assert Decimal(period["trade_adjusted_change"]) == 50
+        record(client, side="SELL", trade_date="2024-01-03", quantity="10.5", fees="0")
+        summary = client.get("/api/portfolio/valuation").json()["summary"]
+        assert Decimal(summary["total_pnl"]) == 50
+        assert Decimal(summary["total_return"]) == Decimal("0.05")
+        assert drip["side"] == "DRIP"

@@ -41,10 +41,12 @@ async def portfolio_performance(ctx: ResearchContext) -> ToolResult:
         (f"当前持仓总市值 {money(summary.market_value)}{mark}，剩余成本基础 {money(summary.remaining_cost_basis)}。"
          f"未实现盈亏 {money(summary.unrealized_pnl)}，相对剩余成本的未实现收益率 "
          f"{percent(summary.unrealized_pnl, summary.remaining_cost_basis)}。"
+         f"累计再投资分红 {money(summary.reinvested_dividends)}，净投入本金 {money(summary.net_cash_contributed)}，总盈亏 {money(summary.total_pnl)}，相对累计外部买入资金的简单总收益率 {percent(summary.total_pnl, summary.total_buy_cash)}。 "
          f"账本累计已实现盈亏 {money(summary.realized_pnl)}。估值覆盖截至 {as_of}。") if zh else
         (f"Current market value {money(summary.market_value)}{mark}; remaining cost basis {money(summary.remaining_cost_basis)}. "
          f"Unrealized P&L {money(summary.unrealized_pnl)} "
          f"({percent(summary.unrealized_pnl, summary.remaining_cost_basis)} on remaining cost). "
+         f"Reinvested dividends {money(summary.reinvested_dividends)}; net cash contributed {money(summary.net_cash_contributed)}; total P&L {money(summary.total_pnl)} ({percent(summary.total_pnl, summary.total_buy_cash)} on cumulative external buy cash). "
          f"Lifetime realized P&L {money(summary.realized_pnl)}. Valuation coverage as of {as_of}."),
         observed_at=summary.quote_as_of, retrieved_at=max(updates, default=ctx.now()), stale=summary.is_stale,
     )

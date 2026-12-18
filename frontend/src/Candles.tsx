@@ -46,9 +46,9 @@ export default function Candles({ history, trades }: { history: MarketHistory; t
     const theme = readChartTheme(host.current)
     const markers: SeriesMarker<Time>[] = trades.filter(trade => dates.has(trade.trade_date)).map(trade => ({
       time: trade.trade_date,
-      position: trade.side === 'BUY' ? 'belowBar' : 'aboveBar',
-      color: trade.side === 'BUY' ? theme.gain : theme.loss,
-      shape: trade.side === 'BUY' ? 'arrowUp' : 'arrowDown',
+      position: trade.side !== 'SELL' ? 'belowBar' : 'aboveBar',
+      color: trade.side !== 'SELL' ? theme.gain : theme.loss,
+      shape: trade.side !== 'SELL' ? 'arrowUp' : 'arrowDown',
       text: trade.side,
     }))
     markers.sort((a, b) => String(a.time).localeCompare(String(b.time)))
@@ -57,7 +57,7 @@ export default function Candles({ history, trades }: { history: MarketHistory; t
 
   const unmatched = trades.filter(trade => !dates.has(trade.trade_date)).length
   return <>
-    <div className="chart candles" ref={host} role="img" aria-label={history.symbol + ' daily candlesticks with buy and sell markers'} />
+    <div className="chart candles" ref={host} role="img" aria-label={history.symbol + ' daily candlesticks with buy, sell and DRIP markers'} />
     {unmatched > 0 && <p className="chart-note">{unmatched} {unmatched === 1 ? 'trade has' : 'trades have'} no candle on the recorded date.</p>}
   </>
 }

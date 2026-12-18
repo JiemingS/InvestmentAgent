@@ -1,7 +1,7 @@
 export type TradeInput = {
   symbol: string
   account: string | null
-  side: 'BUY' | 'SELL'
+  side: 'BUY' | 'SELL' | 'DRIP'
   trade_date: string
   quantity: string
   unit_price: string
@@ -26,6 +26,10 @@ export type Position = {
 
 export type Summary = {
   net_cash_contributed: string
+  total_buy_cash: string
+  reinvested_dividends: string
+  total_pnl: string | null
+  total_return: string | null
   remaining_cost_basis: string
   realized_pnl: string
   market_value: string | null
